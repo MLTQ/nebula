@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nebula
+Name[da]=Nebula
+Comment=3D multimodal media explorer and disk organizer powered by local CUDA Clipstral
+Comment[da]=3D-medieudforsker og diskorganisator drevet af lokal CUDA Clipstral
+Exec=nebula %f
+Icon=nebula
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+StartupWMClass=nebula
