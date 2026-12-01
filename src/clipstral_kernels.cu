@@ -1325,6 +1325,48 @@ GpuInfo ClipstralEngine::detectBestGpu() {
     return best;
 }
 
+int ClipstralEngine::bestCudaDeviceForMemory(size_t preferredFreeBytes) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
+        return -1;
+
+    int bestIdx = -1;
+    int bestSm = -1;
+    size_t bestFree = 0;
+    bool bestFits = false;
+
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess)
+            continue;
+        size_t freeMem = 0, totalMem = prop.totalGlobalMem;
+        if (cudaSetDevice(i) == cudaSuccess)
+            cudaMemGetInfo(&freeMem, &totalMem);
+        int sm = prop.major * 10 + prop.minor;
+        bool fits = (freeMem >= preferredFreeBytes);
+
+        bool better = false;
+        if (bestIdx < 0) {
+            better = true;
+        } else if (fits != bestFits) {
+            better = fits;
+        } else if (fits) {
+            if (sm > bestSm || (sm == bestSm && freeMem > bestFree))
+                better = true;
+        } else if (freeMem > bestFree) {
+            better = true;
+        }
+
+        if (better) {
+            bestIdx = i;
+            bestSm = sm;
+            bestFree = freeMem;
+            bestFits = fits;
+        }
+    }
+    return bestIdx;
+}
+
 bool ClipstralEngine::load(const std::string &modelDir, Precision precision, std::string &errorOut) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     m_impl->release();

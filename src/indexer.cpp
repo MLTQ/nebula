@@ -16,6 +16,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 
 #include <algorithm>
 #include <cmath>
@@ -176,10 +177,32 @@ bool MediaIndexer::isImageFile(const QString &path) {
 }
 
 QString MediaIndexer::findWhisperExecutable() {
+    // Always prefer native C++/CUDA whisper.cpp over Python whisper
     for (const QString &cand : {QString("whisper-cli"), QString("whisper-cpp"), QString("whisper")}) {
         QString p = findTool(cand);
         if (!p.isEmpty())
             return p;
+    }
+    return {};
+}
+
+QString MediaIndexer::findWhisperModelPath() {
+    const QString env = qEnvironmentVariable("NEBULA_WHISPER_MODEL");
+    if (!env.isEmpty() && QFileInfo::exists(env))
+        return env;
+
+    const QString home = QDir::homePath();
+    const QStringList candidates = {
+        home + "/.cache/nebula/models/whisper/ggml-base.bin",
+        home + "/.cache/nebula/models/whisper/ggml-base.en.bin",
+        home + "/.cache/nebula/models/whisper/ggml-small.bin",
+        home + "/.cache/nebula/models/whisper/ggml-tiny.bin",
+        home + "/.local/share/whisper/ggml-base.bin",
+        "/usr/share/whisper.cpp/ggml-base.bin",
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo::exists(c))
+            return c;
     }
     return {};
 }
@@ -438,7 +461,9 @@ bool MediaIndexer::extractVideoFramesRgb(const QString &path, double durationSec
 }
 
 QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool hasEmbeddedSubs,
-                                                   const IndexOptions &options) {
+                                                   const IndexOptions &options,
+                                                   std::atomic<bool> &cancelFlag,
+                                                   const std::function<void(const QString &)> &onStage) {
     QFileInfo fi(path);
     const QString stem = fi.absolutePath() + "/" + fi.completeBaseName();
 
@@ -467,7 +492,7 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
         }
     }
 
-    if (!options.transcribeSpeech)
+    if (!options.transcribeSpeech || cancelFlag.load())
         return {};
 
     const QString whisperExe = findWhisperExecutable();
@@ -479,38 +504,102 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
     if (!tmpDir.isValid())
         return {};
 
+    if (onStage)
+        onStage("Extracting audio for Whisper");
+
     const QString wavPath = tmpDir.filePath("audio.wav");
     QProcess wavProc;
     wavProc.start(ffmpeg, {
         "-v", "error", "-nostdin",
         "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavPath
     });
-    if (!wavProc.waitForFinished(120000) || wavProc.exitCode() != 0 || !QFileInfo::exists(wavPath))
+    while (!wavProc.waitForFinished(250)) {
+        if (cancelFlag.load()) {
+            wavProc.kill();
+            wavProc.waitForFinished(2000);
+            return {};
+        }
+    }
+    if (wavProc.exitCode() != 0 || !QFileInfo::exists(wavPath) || QFileInfo(wavPath).size() < 1024)
         return {};
 
     QProcess wProc;
+    wProc.setProcessChannelMode(QProcess::MergedChannels);
+
+    // Pin whisper to whichever CUDA GPU has >= 700 MB free (preferring higher SM like RTX 4090)
+    int bestGpu = ClipstralEngine::bestCudaDeviceForMemory(size_t(700) * 1024 * 1024);
+    if (bestGpu >= 0) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("CUDA_VISIBLE_DEVICES", QString::number(bestGpu));
+        wProc.setProcessEnvironment(env);
+    }
+
     const QString exeName = QFileInfo(whisperExe).fileName();
-    if (exeName.contains("whisper-cli") || exeName.contains("whisper-cpp")) {
+    const QString ggmlModel = findWhisperModelPath();
+    const bool isNativeCpp = (exeName.contains("whisper-cli") || exeName.contains("whisper-cpp")) && !ggmlModel.isEmpty();
+
+    QString expectedSrtPath;
+    if (isNativeCpp) {
+        if (onStage)
+            onStage("Transcribing speech (whisper.cpp CUDA)");
         const QString outPrefix = tmpDir.filePath("transcript");
-        wProc.start(whisperExe, {"-f", wavPath, "-osrt", "-of", outPrefix});
-        if (wProc.waitForFinished(600000) && wProc.exitCode() == 0) {
-            QFile sf(outPrefix + ".srt");
-            if (sf.open(QIODevice::ReadOnly))
-                return QString::fromUtf8(sf.readAll());
-        }
+        expectedSrtPath = outPrefix + ".srt";
+        const int threads = std::clamp(QThread::idealThreadCount(), 2, 8);
+        wProc.start(whisperExe, {
+            "-m", ggmlModel,
+            "-f", wavPath,
+            "-l", "auto",
+            "-t", QString::number(threads),
+            "-fa",
+            "-pp",
+            "-osrt",
+            "-of", outPrefix
+        });
     } else {
+        if (onStage)
+            onStage("Transcribing speech (whisper)");
+        expectedSrtPath = tmpDir.filePath("audio.srt");
         wProc.start(whisperExe, {
             wavPath,
             "--model", options.whisperModel,
-            "--device", "cuda",
+            "--device", bestGpu >= 0 ? "cuda" : "cpu",
             "--output_format", "srt",
             "--output_dir", tmpDir.path()
         });
-        if (wProc.waitForFinished(600000) && wProc.exitCode() == 0) {
-            QFile sf(tmpDir.filePath("audio.srt"));
-            if (sf.open(QIODevice::ReadOnly))
-                return QString::fromUtf8(sf.readAll());
+    }
+
+    // Stream live progress percentage / timestamps while supporting instant Cancel
+    static const QRegularExpression pctRx(R"(progress\s*=\s*(\d+)%)");
+    static const QRegularExpression tsRx(R"(\[(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->)");
+    QString lineBuf;
+    while (wProc.state() != QProcess::NotRunning) {
+        if (cancelFlag.load()) {
+            wProc.kill();
+            wProc.waitForFinished(2000);
+            return {};
         }
+        if (wProc.waitForReadyRead(250)) {
+            lineBuf += QString::fromUtf8(wProc.readAll());
+            int nl = -1;
+            while ((nl = lineBuf.indexOf('\n')) >= 0) {
+                const QString line = lineBuf.left(nl);
+                lineBuf.remove(0, nl + 1);
+                auto pm = pctRx.match(line);
+                if (pm.hasMatch() && onStage) {
+                    onStage(QString("Transcribing speech (%1%)").arg(pm.captured(1)));
+                } else {
+                    auto tm = tsRx.match(line);
+                    if (tm.hasMatch() && onStage)
+                        onStage(QString("Transcribing @ %1").arg(tm.captured(1).left(8)));
+                }
+            }
+        }
+    }
+
+    if (wProc.exitCode() == 0 && QFileInfo::exists(expectedSrtPath)) {
+        QFile sf(expectedSrtPath);
+        if (sf.open(QIODevice::ReadOnly))
+            return QString::fromUtf8(sf.readAll());
     }
     return {};
 }
@@ -554,6 +643,8 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
 
     for (int idx = 0; idx < files.size(); ++idx) {
         if (cancelFlag.load()) {
+            if (prog.indexed > 0)
+                recomputeLayout(root.absolutePath(), "combined", errorOut);
             errorOut = "Cancelled";
             return false;
         }
@@ -632,7 +723,17 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
 
         QString rawSubs;
         if (!isImg) {
-            rawSubs = extractSubtitlesOrTranscript(path, hasSubs, options);
+            rawSubs = extractSubtitlesOrTranscript(path, hasSubs, options, cancelFlag, [&](const QString &st) {
+                prog.stage = st;
+                if (onProgress)
+                    onProgress(prog);
+            });
+            if (cancelFlag.load()) {
+                if (prog.indexed > 0)
+                    recomputeLayout(root.absolutePath(), "combined", errorOut);
+                errorOut = "Cancelled";
+                return false;
+            }
         }
 
         if (!rawSubs.isEmpty()) {

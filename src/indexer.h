@@ -60,6 +60,7 @@ public:
     static bool isVideoFile(const QString &path);
     static bool isImageFile(const QString &path);
     static QString findWhisperExecutable();
+    static QString findWhisperModelPath();
 
 private:
     struct ConceptEntry {
@@ -77,7 +78,9 @@ private:
                                int targetW, int targetH, std::vector<uint8_t> &outRgb, int &actualFrames);
     bool extractImageRgb(const QString &path, int targetW, int targetH, std::vector<uint8_t> &outRgb);
     QString extractSubtitlesOrTranscript(const QString &path, bool hasEmbeddedSubs,
-                                         const IndexOptions &options);
+                                         const IndexOptions &options,
+                                         std::atomic<bool> &cancelFlag,
+                                         const std::function<void(const QString &)> &onStage);
 
     ClipstralEngine &m_engine;
     BpeTokenizer &m_tokenizer;

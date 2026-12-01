@@ -48,6 +48,10 @@ public:
     // Selects the best CUDA device (highest SM capability, then highest VRAM).
     static GpuInfo detectBestGpu();
 
+    // Returns the CUDA device index with the most free VRAM (preferring higher SM when
+    // free VRAM >= preferredFreeBytes), or -1 if no CUDA GPU is available.
+    static int bestCudaDeviceForMemory(size_t preferredFreeBytes);
+
     // Loads weights from a directory containing model.safetensors.
     // Returns false and populates errorOut on failure.
     bool load(const std::string &modelDir, Precision precision, std::string &errorOut);
