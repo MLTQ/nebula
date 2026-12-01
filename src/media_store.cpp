@@ -724,6 +724,30 @@ int MediaStore::pruneMissingFiles(const QString &rootDirPrefix) {
     return removed;
 }
 
+bool MediaStore::clearAll() {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    if (!m_db)
+        return false;
+    QString err;
+    const char *sql = R"SQL(
+        BEGIN IMMEDIATE;
+        DELETE FROM transcript_chunks;
+        DELETE FROM video_sections;
+        DELETE FROM media_items;
+        DELETE FROM gmm_clusters;
+        DELETE FROM move_entries;
+        DELETE FROM move_batches;
+        DELETE FROM app_settings;
+        COMMIT;
+    )SQL";
+    if (!execSql(sql, err)) {
+        execSql("ROLLBACK;", err);
+        return false;
+    }
+    execSql("VACUUM;", err);
+    return true;
+}
+
 QString MediaStore::getSetting(const QString &key, const QString &defaultValue) const {
     std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)

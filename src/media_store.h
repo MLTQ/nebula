@@ -146,6 +146,9 @@ public:
     // Removes entries whose files no longer exist on disk.
     int pruneMissingFiles(const QString &rootDirPrefix = {});
 
+    // Clears all cached media embeddings, thumbnails, sections, clusters, move history, and root setting.
+    bool clearAll();
+
     // Persists lightweight app preferences (such as the last opened root directory).
     QString getSetting(const QString &key, const QString &defaultValue = {}) const;
     bool setSetting(const QString &key, const QString &value);

@@ -151,6 +151,7 @@ public:
     Q_INVOKABLE void startIndexing(bool forceReindex = false);
     Q_INVOKABLE void cancelIndexing();
     Q_INVOKABLE void recomputeLayoutNow();
+    Q_INVOKABLE void clearCache();
     Q_INVOKABLE void clearSearch();
     Q_INVOKABLE void openMedia(int index, double startSecOverride = -1.0);
     Q_INVOKABLE void openMediaById(qint64 mediaId, double startSecOverride = -1.0);

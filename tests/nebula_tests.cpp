@@ -309,6 +309,17 @@ private slots:
         }
         QCOMPARE(nonZeroItems, 12);
         QCOMPARE(nonZeroSections, 48);
+
+        // Clearing cache wipes SQLite index & resets state so user can rebuild on a fresh folder
+        backend.clearCache();
+        QCOMPARE(backend.itemCount(), 0);
+        QVERIFY(backend.rootDir().isEmpty());
+        QVERIFY(backend.clusters().empty());
+
+        // Reopening the same DB confirms persistence of the cleared state
+        Backend reopened(dbPath, dir.filePath("missing_model"), &picker);
+        QCOMPARE(reopened.itemCount(), 0);
+        QVERIFY(reopened.rootDir().isEmpty());
     }
 
 private:

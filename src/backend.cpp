@@ -320,6 +320,46 @@ void Backend::recomputeLayoutNow() {
     }
 }
 
+void Backend::clearCache() {
+    if (m_indexing) {
+        setBanner(tr("Cancel indexing before clearing the cache."), false);
+        return;
+    }
+    if (!m_store.clearAll()) {
+        setBanner(tr("Failed to clear library cache."), true);
+        return;
+    }
+
+    m_rootDir.clear();
+    m_items.clear();
+    m_clusters.clear();
+    m_selectedIds.clear();
+    m_inspectedIndex = -1;
+    m_activeClusterId = -1;
+    m_hoveredIndex = -1;
+    m_hoveredSectionIndex = -1;
+    m_plan = {};
+    m_searchQuery.clear();
+    m_lastQueryEmbed.clear();
+    m_lastQueryMs = 0.0;
+    m_matchScores.clear();
+    m_matchFlags.clear();
+    m_matchSnippets.clear();
+    m_matchTimestamps.clear();
+    m_matchingCount = 0;
+
+    emit libraryChanged();
+    emit clustersChanged();
+    emit snakeChanged();
+    emit activeClusterChanged();
+    emit selectionChanged();
+    emit planChanged();
+    emit historyChanged();
+    emit searchResultsChanged();
+    refreshHoveredInfo();
+    setBanner(tr("Library cache cleared. Pick a media folder to index."), false);
+}
+
 void Backend::setSearchQuery(const QString &query) {
     m_searchQuery = query;
     const QString trimmed = query.trimmed();

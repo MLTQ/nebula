@@ -364,6 +364,59 @@ ApplicationWindow {
                     ToolTip.text: qsTr("Open and index a folder (O)")
                 }
 
+                // Clear Cache button (two-click arming to prevent accidental wipes)
+                Rectangle {
+                    id: clearCacheBtn
+                    property bool armed: false
+                    visible: backend.itemCount > 0 && !backend.indexing
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: clearCacheLbl.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: armed ? Qt.rgba(0.86, 0.18, 0.22, 0.90)
+                                 : (clearCacheHover.hovered ? Qt.rgba(0.86, 0.18, 0.22, 0.22) : Qt.rgba(1, 1, 1, 0.06))
+                    border.color: armed ? "#f87171"
+                                        : (clearCacheHover.hovered ? Qt.rgba(0.95, 0.40, 0.42, 0.65) : Qt.rgba(1, 1, 1, 0.12))
+                    border.width: 1
+
+                    HoverHandler { id: clearCacheHover }
+
+                    Text {
+                        id: clearCacheLbl
+                        anchors.centerIn: parent
+                        text: clearCacheBtn.armed ? qsTr("Confirm Clear?") : qsTr("Clear Cache")
+                        color: clearCacheBtn.armed ? "#ffffff" : "#cbd5e1"
+                        font.pixelSize: 11
+                        font.weight: clearCacheBtn.armed ? Font.Bold : Font.Medium
+                    }
+
+                    Timer {
+                        id: clearArmTimer
+                        interval: 4000
+                        onTriggered: clearCacheBtn.armed = false
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (clearCacheBtn.armed) {
+                                clearArmTimer.stop()
+                                clearCacheBtn.armed = false
+                                backend.clearCache()
+                                viewport.resetCamera()
+                            } else {
+                                clearCacheBtn.armed = true
+                                clearArmTimer.restart()
+                            }
+                        }
+                    }
+
+                    ToolTip.visible: clearCacheHover.hovered
+                    ToolTip.text: clearCacheBtn.armed
+                        ? qsTr("Click again to delete all cached embeddings & thumbnails (media files on disk are untouched)")
+                        : qsTr("Delete cached library index to rebuild on a different folder")
+                }
+
                 // Semantic Search Bar
                 Rectangle {
                     Layout.fillWidth: true
