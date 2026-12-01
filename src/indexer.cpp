@@ -837,6 +837,18 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
 
         m_store.upsertItem(item);
         prog.indexed++;
+
+        // Periodically recompute 3D UMAP + GMM-AIC layout during long indexing runs so
+        // videos populate 3D space live and an abrupt close never leaves items stuck at (0,0,0).
+        if (prog.indexed == 3 || (prog.indexed > 3 && prog.indexed % 10 == 0)) {
+            QString layoutErr;
+            if (recomputeLayout(root.absolutePath(), "combined", layoutErr)) {
+                prog.layoutUpdated = true;
+                if (onProgress)
+                    onProgress(prog);
+                prog.layoutUpdated = false;
+            }
+        }
     }
 
     m_store.pruneMissingFiles(root.absolutePath());
@@ -977,6 +989,89 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
         }
     }
     m_store.updateSectionPositions(secIds, sx, sy, sz);
+    return true;
+}
+
+bool MediaIndexer::relabelClustersFromEmbeddings(const QString &rootDir,
+                                                 const QString &embeddingMode,
+                                                 QString &errorOut) {
+    if (!m_engine.isLoaded() || !m_tokenizer.isLoaded())
+        return false;
+
+    auto items = m_store.loadAll(rootDir);
+    auto clusters = m_store.loadClusterSummary(rootDir);
+    if (items.empty() || clusters.empty())
+        return false;
+
+    ensureConceptBank();
+    if (m_concepts.empty())
+        return false;
+
+    constexpr int D = ClipstralEngine::kEmbedDim;
+    QHash<int, std::vector<float>> centroids;
+    for (const auto &it : items) {
+        if (it.clusterId < 0)
+            continue;
+        const std::vector<float> *src = &it.combinedEmbed;
+        if (embeddingMode == "visual" && it.visualEmbed.size() == D)
+            src = &it.visualEmbed;
+        else if (embeddingMode == "transcript" && it.textEmbed.size() == D)
+            src = &it.textEmbed;
+        else if (src->size() != D && it.visualEmbed.size() == D)
+            src = &it.visualEmbed;
+        if (src->size() != D)
+            continue;
+        auto &acc = centroids[it.clusterId];
+        if (acc.empty())
+            acc.assign(D, 0.0f);
+        for (int d = 0; d < D; ++d)
+            acc[d] += (*src)[d];
+    }
+
+    QSet<QString> usedLabels;
+    QHash<int, QString> newNames;
+    for (auto &ci : clusters) {
+        auto itCent = centroids.find(ci.clusterId);
+        if (itCent != centroids.end() && !itCent.value().empty()) {
+            auto normCent = normalizeVec(itCent.value());
+            int bestIdx = -1;
+            float bestSim = -2.0f;
+            for (int t = 0; t < static_cast<int>(m_concepts.size()); ++t) {
+                float s = dotVec(normCent, m_concepts[t].embed);
+                if (s > bestSim && !usedLabels.contains(m_concepts[t].label)) {
+                    bestSim = s;
+                    bestIdx = t;
+                }
+            }
+            if (bestIdx >= 0 && bestSim > 0.14f) {
+                ci.label = m_concepts[bestIdx].label;
+                usedLabels.insert(ci.label);
+            }
+        }
+        newNames.insert(ci.clusterId, ci.label);
+    }
+
+    const int n = static_cast<int>(items.size());
+    std::vector<int64_t> ids(n);
+    std::vector<float> px(n), py(n), pz(n), probs(n);
+    std::vector<int> cids(n);
+    std::vector<QString> clbls(n);
+    for (int i = 0; i < n; ++i) {
+        ids[i] = items[i].id;
+        px[i] = items[i].posX;
+        py[i] = items[i].posY;
+        pz[i] = items[i].posZ;
+        cids[i] = items[i].clusterId;
+        probs[i] = items[i].clusterProb;
+        clbls[i] = newNames.value(items[i].clusterId, items[i].clusterLabel);
+    }
+
+    if (!m_store.updateLayoutAndClusters(ids, px, py, pz, cids, probs, clbls)) {
+        errorOut = "Failed to save relabeled clusters to SQLite";
+        return false;
+    }
+    double aic = clusters.empty() ? 0.0 : clusters.front().aicScore;
+    m_store.saveClusterSummary(rootDir, aic, clusters);
     return true;
 }
 

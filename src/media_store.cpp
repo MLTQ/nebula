@@ -42,6 +42,7 @@ void MediaStore::ensureColumn(const char *table, const char *colName, const char
 }
 
 bool MediaStore::open(const QString &dbPath, QString &errorOut) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     close();
     QDir().mkpath(QFileInfo(dbPath).absolutePath());
     int rc = sqlite3_open(dbPath.toUtf8().constData(), &m_db);
@@ -50,10 +51,15 @@ bool MediaStore::open(const QString &dbPath, QString &errorOut) {
         close();
         return false;
     }
+    sqlite3_busy_timeout(m_db, 5000);
 
     const char *schema = R"SQL(
         PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS media_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT UNIQUE NOT NULL,
@@ -143,6 +149,7 @@ bool MediaStore::open(const QString &dbPath, QString &errorOut) {
 }
 
 void MediaStore::close() {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (m_db) {
         sqlite3_close(m_db);
         m_db = nullptr;
@@ -150,6 +157,7 @@ void MediaStore::close() {
 }
 
 bool MediaStore::isUpToDate(const QString &path, int64_t mtime, int64_t sizeBytes, bool requireSections) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)
         return false;
     const char *sql =
@@ -175,6 +183,7 @@ bool MediaStore::isUpToDate(const QString &path, int64_t mtime, int64_t sizeByte
 }
 
 int64_t MediaStore::upsertItem(const MediaItem &item) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)
         return -1;
 
@@ -311,6 +320,7 @@ int64_t MediaStore::upsertItem(const MediaItem &item) {
 }
 
 std::vector<MediaItem> MediaStore::loadAll(const QString &rootDirPrefix) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     std::vector<MediaItem> out;
     if (!m_db)
         return out;
@@ -433,6 +443,7 @@ bool MediaStore::updateLayoutAndClusters(const std::vector<int64_t> &ids,
                                          const std::vector<int> &clusters,
                                          const std::vector<float> &clusterProbs,
                                          const std::vector<QString> &clusterLabels) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db || ids.empty())
         return true;
     QString err;
@@ -464,6 +475,7 @@ bool MediaStore::updateSectionPositions(const std::vector<int64_t> &sectionIds,
                                         const std::vector<float> &posX,
                                         const std::vector<float> &posY,
                                         const std::vector<float> &posZ) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db || sectionIds.empty())
         return true;
     QString err;
@@ -486,6 +498,7 @@ bool MediaStore::updateSectionPositions(const std::vector<int64_t> &sectionIds,
 }
 
 bool MediaStore::saveClusterSummary(const QString &rootDir, double aicScore, const std::vector<ClusterInfo> &clusters) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)
         return false;
     QString err;
@@ -522,6 +535,7 @@ bool MediaStore::saveClusterSummary(const QString &rootDir, double aicScore, con
 }
 
 std::vector<ClusterInfo> MediaStore::loadClusterSummary(const QString &rootDir) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     std::vector<ClusterInfo> out;
     if (!m_db)
         return out;
@@ -550,6 +564,7 @@ std::vector<ClusterInfo> MediaStore::loadClusterSummary(const QString &rootDir) 
 }
 
 bool MediaStore::updateItemPath(int64_t mediaId, const QString &newPath) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)
         return false;
     QFileInfo fi(newPath);
@@ -569,6 +584,7 @@ bool MediaStore::updateItemPath(int64_t mediaId, const QString &newPath) {
 }
 
 int64_t MediaStore::recordMoveBatch(const QString &description, const std::vector<MoveEntry> &entries) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db || entries.empty())
         return -1;
     QString err;
@@ -640,16 +656,19 @@ static bool loadBatchByQuery(sqlite3 *db, const char *sql, MoveBatch &out) {
 }
 
 bool MediaStore::latestUndoableBatch(MoveBatch &out) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db) return false;
     return loadBatchByQuery(m_db, "SELECT id, created_at, description, undone FROM move_batches WHERE undone = 0 ORDER BY id DESC LIMIT 1;", out);
 }
 
 bool MediaStore::latestRedoableBatch(MoveBatch &out) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db) return false;
     return loadBatchByQuery(m_db, "SELECT id, created_at, description, undone FROM move_batches WHERE undone = 1 ORDER BY id ASC LIMIT 1;", out);
 }
 
 bool MediaStore::markBatchUndone(int64_t batchId, bool undone) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db) return false;
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, "UPDATE move_batches SET undone = ? WHERE id = ?;", -1, &stmt, nullptr) != SQLITE_OK)
@@ -662,6 +681,7 @@ bool MediaStore::markBatchUndone(int64_t batchId, bool undone) {
 }
 
 int MediaStore::undoableBatchCount() const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db) return 0;
     sqlite3_stmt *stmt = nullptr;
     int cnt = 0;
@@ -674,6 +694,7 @@ int MediaStore::undoableBatchCount() const {
 }
 
 int MediaStore::redoableBatchCount() const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db) return 0;
     sqlite3_stmt *stmt = nullptr;
     int cnt = 0;
@@ -686,6 +707,7 @@ int MediaStore::redoableBatchCount() const {
 }
 
 int MediaStore::pruneMissingFiles(const QString &rootDirPrefix) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
     auto items = loadAll(rootDirPrefix);
     int removed = 0;
     for (const auto &it : items) {
@@ -700,6 +722,42 @@ int MediaStore::pruneMissingFiles(const QString &rootDirPrefix) {
         }
     }
     return removed;
+}
+
+QString MediaStore::getSetting(const QString &key, const QString &defaultValue) const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    if (!m_db)
+        return defaultValue;
+    sqlite3_stmt *stmt = nullptr;
+    QString val = defaultValue;
+    if (sqlite3_prepare_v2(m_db, "SELECT value FROM app_settings WHERE key = ?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        const QByteArray k = key.toUtf8();
+        sqlite3_bind_text(stmt, 1, k.constData(), k.size(), SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (const unsigned char *txt = sqlite3_column_text(stmt, 0))
+                val = QString::fromUtf8(reinterpret_cast<const char *>(txt));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return val;
+}
+
+bool MediaStore::setSetting(const QString &key, const QString &value) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    if (!m_db)
+        return false;
+    sqlite3_stmt *stmt = nullptr;
+    const char *sql = "INSERT INTO app_settings(key, value) VALUES(?, ?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    const QByteArray k = key.toUtf8();
+    const QByteArray v = value.toUtf8();
+    sqlite3_bind_text(stmt, 1, k.constData(), k.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, v.constData(), v.size(), SQLITE_TRANSIENT);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
 }
 
 } // namespace nebula

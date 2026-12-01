@@ -194,26 +194,55 @@ void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float>
     }
 }
 
+int selectUmapCudaDevice(size_t requiredBytes) {
+    int devCount = 0;
+    if (cudaGetDeviceCount(&devCount) != cudaSuccess || devCount <= 0)
+        return -1;
+    int bestDev = -1;
+    size_t bestFree = 0;
+    for (int d = 0; d < devCount; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess)
+            continue;
+        size_t freeB = 0, totalB = 0;
+        if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess)
+            continue;
+        if (freeB >= requiredBytes && freeB > bestFree) {
+            bestFree = freeB;
+            bestDev = d;
+        }
+    }
+    if (bestDev >= 0) {
+        if (cudaSetDevice(bestDev) != cudaSuccess)
+            return -1;
+    }
+    return bestDev;
+}
+
 void computePairwiseCosineDist(const std::vector<float> &emb, int n, int dim, std::vector<float> &distOut) {
     distOut.resize(static_cast<size_t>(n) * n);
 
-    int devCount = 0;
-    if (n >= 16 && cudaGetDeviceCount(&devCount) == cudaSuccess && devCount > 0) {
+    size_t eBytes = static_cast<size_t>(n) * dim * sizeof(float);
+    size_t dBytes = static_cast<size_t>(n) * n * sizeof(float);
+    if (n >= 16 && selectUmapCudaDevice(eBytes + dBytes + (size_t(32) << 20)) >= 0) {
         float *dE = nullptr, *dD = nullptr;
-        size_t eBytes = static_cast<size_t>(n) * dim * sizeof(float);
-        size_t dBytes = static_cast<size_t>(n) * n * sizeof(float);
+        bool ok = false;
         if (cudaMalloc(&dE, eBytes) == cudaSuccess && cudaMalloc(&dD, dBytes) == cudaSuccess) {
-            cudaMemcpy(dE, emb.data(), eBytes, cudaMemcpyHostToDevice);
-            dim3 block(16, 16);
-            dim3 grid((n + 15) / 16, (n + 15) / 16);
-            cosine_dist_matrix_kernel<<<grid, block>>>(dE, dD, n, dim);
-            cudaMemcpy(distOut.data(), dD, dBytes, cudaMemcpyDeviceToHost);
-            cudaFree(dE);
-            cudaFree(dD);
-            return;
+            if (cudaMemcpy(dE, emb.data(), eBytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                dim3 block(16, 16);
+                dim3 grid((n + 15) / 16, (n + 15) / 16);
+                cosine_dist_matrix_kernel<<<grid, block>>>(dE, dD, n, dim);
+                if (cudaGetLastError() == cudaSuccess &&
+                    cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(distOut.data(), dD, dBytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    ok = true;
+                }
+            }
         }
         if (dE) cudaFree(dE);
         if (dD) cudaFree(dD);
+        if (ok)
+            return;
+        cudaGetLastError(); // clear sticky error before CPU fallback
     }
 
     for (int i = 0; i < n; ++i) {
@@ -336,34 +365,45 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
     const int nEdges = static_cast<int>(head.size());
 
     bool ranOnGpu = false;
-    int devCount = 0;
-    if (nEdges > 0 && cudaGetDeviceCount(&devCount) == cudaSuccess && devCount > 0) {
+    const size_t gpuNeed = coords.size() * sizeof(float) +
+                           static_cast<size_t>(nEdges) * (2 * sizeof(int) + sizeof(float)) +
+                           (size_t(32) << 20);
+    if (nEdges > 0 && selectUmapCudaDevice(gpuNeed) >= 0) {
         float *dCoords = nullptr, *dWeights = nullptr;
         int *dHead = nullptr, *dTail = nullptr;
         if (cudaMalloc(&dCoords, coords.size() * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&dHead, nEdges * sizeof(int)) == cudaSuccess &&
             cudaMalloc(&dTail, nEdges * sizeof(int)) == cudaSuccess &&
             cudaMalloc(&dWeights, nEdges * sizeof(float)) == cudaSuccess) {
-            cudaMemcpy(dCoords, coords.data(), coords.size() * sizeof(float), cudaMemcpyHostToDevice);
-            cudaMemcpy(dHead, head.data(), nEdges * sizeof(int), cudaMemcpyHostToDevice);
-            cudaMemcpy(dTail, tail.data(), nEdges * sizeof(int), cudaMemcpyHostToDevice);
-            cudaMemcpy(dWeights, weights.data(), nEdges * sizeof(float), cudaMemcpyHostToDevice);
+            bool ok = (cudaMemcpy(dCoords, coords.data(), coords.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(dHead, head.data(), nEdges * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(dTail, tail.data(), nEdges * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(dWeights, weights.data(), nEdges * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
-            int blocks = (nEdges + 255) / 256;
-            for (int epoch = 0; epoch < params.epochs; ++epoch) {
-                float alpha = 1.0f * (1.0f - float(epoch) / float(params.epochs));
-                uint32_t seed = params.seed + static_cast<uint32_t>(epoch) * 1664525u + 1013904223u;
-                umap_sgd_epoch_kernel<<<blocks, 256>>>(dCoords, dHead, dTail, dWeights,
-                                                       nEdges, nItems, a, b, alpha,
-                                                       params.negativeSampleRate, seed);
+            if (ok) {
+                int blocks = (nEdges + 255) / 256;
+                for (int epoch = 0; epoch < params.epochs; ++epoch) {
+                    float alpha = 1.0f * (1.0f - float(epoch) / float(params.epochs));
+                    uint32_t seed = params.seed + static_cast<uint32_t>(epoch) * 1664525u + 1013904223u;
+                    umap_sgd_epoch_kernel<<<blocks, 256>>>(dCoords, dHead, dTail, dWeights,
+                                                           nEdges, nItems, a, b, alpha,
+                                                           params.negativeSampleRate, seed);
+                }
+                if (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess) {
+                    std::vector<float> gpuCoords(coords.size());
+                    if (cudaMemcpy(gpuCoords.data(), dCoords, gpuCoords.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        coords.swap(gpuCoords);
+                        ranOnGpu = true;
+                    }
+                }
             }
-            cudaMemcpy(coords.data(), dCoords, coords.size() * sizeof(float), cudaMemcpyDeviceToHost);
-            ranOnGpu = true;
         }
         if (dCoords) cudaFree(dCoords);
         if (dHead) cudaFree(dHead);
         if (dTail) cudaFree(dTail);
         if (dWeights) cudaFree(dWeights);
+        if (!ranOnGpu)
+            cudaGetLastError(); // clear sticky error before CPU fallback
     }
 
     if (!ranOnGpu && nEdges > 0) {

@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QString>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 struct sqlite3;
@@ -145,10 +146,15 @@ public:
     // Removes entries whose files no longer exist on disk.
     int pruneMissingFiles(const QString &rootDirPrefix = {});
 
+    // Persists lightweight app preferences (such as the last opened root directory).
+    QString getSetting(const QString &key, const QString &defaultValue = {}) const;
+    bool setSetting(const QString &key, const QString &value);
+
 private:
     bool execSql(const char *sql, QString &errorOut);
     void ensureColumn(const char *table, const char *colName, const char *colDef);
 
+    mutable std::recursive_mutex m_mu;
     sqlite3 *m_db = nullptr;
 };
 

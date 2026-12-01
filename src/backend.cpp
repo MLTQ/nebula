@@ -35,6 +35,23 @@ QString clusterHexColor(int clusterId) {
     return QString::fromLatin1(palette[clusterId % 10]);
 }
 
+QString longestCommonDirectory(const std::vector<nebula::MediaItem> &items) {
+    if (items.empty())
+        return {};
+    QStringList common = QDir::cleanPath(items.front().folder).split('/', Qt::SkipEmptyParts);
+    for (size_t i = 1; i < items.size() && !common.isEmpty(); ++i) {
+        QStringList parts = QDir::cleanPath(items[i].folder).split('/', Qt::SkipEmptyParts);
+        int keep = 0;
+        const int lim = std::min(common.size(), parts.size());
+        while (keep < lim && common[keep] == parts[keep])
+            ++keep;
+        common = common.mid(0, keep);
+    }
+    if (common.isEmpty())
+        return {};
+    return QStringLiteral("/") + common.join('/');
+}
+
 } // namespace
 
 Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *picker, QObject *parent)
@@ -63,6 +80,9 @@ Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *pic
     if (!m_store.open(m_dbPath, dbErr)) {
         setBanner(tr("Failed to open library database: %1").arg(dbErr), true);
     } else {
+        const QString savedRoot = m_store.getSetting("last_root_dir");
+        if (!savedRoot.isEmpty() && QFileInfo::exists(savedRoot) && QFileInfo(savedRoot).isDir())
+            m_rootDir = QDir::cleanPath(savedRoot);
         reloadLibraryFromStore();
     }
 }
@@ -153,6 +173,7 @@ void Backend::loadModelAsync() {
                 m_fp8Enabled = (m_engine.precision() == nebula::Precision::FP8);
                 m_modelStatus = tr("Clipstral ready (%1 · %2)")
                     .arg(m_gpuName, m_fp8Enabled ? "FP8" : "BF16");
+                upgradeClusterLabelsIfReady();
                 if (!m_searchQuery.trimmed().isEmpty())
                     setSearchQuery(m_searchQuery);
             } else {
@@ -196,6 +217,7 @@ void Backend::openDirectory(const QString &dirPath, bool startIndexIfEmpty) {
         return;
     }
     m_rootDir = QDir::cleanPath(fi.absoluteFilePath());
+    m_store.setSetting("last_root_dir", m_rootDir);
     m_selectedIds.clear();
     m_inspectedIndex = -1;
     m_activeClusterId = -1;
@@ -252,6 +274,8 @@ void Backend::startIndexing(bool forceReindex) {
                     m_indexStage = p.stage;
                     m_indexFile = p.currentFile;
                     emit indexingChanged();
+                    if (p.layoutUpdated)
+                        reloadLibraryFromStore(false);
                 }, Qt::QueuedConnection);
             },
             err);
@@ -278,6 +302,22 @@ void Backend::startIndexing(bool forceReindex) {
 
 void Backend::cancelIndexing() {
     m_cancelIndex.store(true);
+}
+
+void Backend::recomputeLayoutNow() {
+    if (m_indexing || m_items.empty())
+        return;
+    nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
+    QString err;
+    if (indexer.recomputeLayout(m_rootDir, m_embeddingMode, err)) {
+        reloadLibraryFromStore(false);
+        setBanner(tr("Recomputed 3D UMAP & %1 GMM-AIC clusters for %2 items.")
+                      .arg(m_clusters.size())
+                      .arg(m_items.size()),
+                  false);
+    } else if (!err.isEmpty()) {
+        setBanner(tr("Layout failed: %1").arg(err), true);
+    }
 }
 
 void Backend::setSearchQuery(const QString &query) {
@@ -971,15 +1011,88 @@ void Backend::rebuildClustersFallback() {
               [](const auto &a, const auto &b) { return a.clusterId < b.clusterId; });
 }
 
-void Backend::reloadLibraryFromStore() {
+bool Backend::needsAutoLayout() const {
+    if (m_items.empty())
+        return false;
+
+    int withEmbed = 0;
+    int atOrigin = 0;
+    bool anyZeroSnake = false;
+    for (const auto &it : m_items) {
+        const bool hasEmb = (it.combinedEmbed.size() == nebula::ClipstralEngine::kEmbedDim ||
+                             it.visualEmbed.size() == nebula::ClipstralEngine::kEmbedDim);
+        if (hasEmb)
+            ++withEmbed;
+        if (std::fabs(it.posX) < 1e-6f && std::fabs(it.posY) < 1e-6f && std::fabs(it.posZ) < 1e-6f)
+            ++atOrigin;
+
+        if (it.sections.size() >= 2) {
+            bool allSecZero = true;
+            for (const auto &s : it.sections) {
+                if (std::fabs(s.posX) > 1e-6f || std::fabs(s.posY) > 1e-6f || std::fabs(s.posZ) > 1e-6f) {
+                    allSecZero = false;
+                    break;
+                }
+            }
+            if (allSecZero)
+                anyZeroSnake = true;
+        }
+    }
+
+    if (withEmbed == 0)
+        return false;
+    if (m_items.size() == 1)
+        return m_clusters.empty() || anyZeroSnake;
+
+    // If half or more items are stacked at (0,0,0) (e.g. closed mid-indexing), or no clusters exist yet,
+    // or 4D snake sections haven't been projected yet, recompute layout automatically.
+    return (atOrigin * 2 >= static_cast<int>(m_items.size())) || m_clusters.empty() || anyZeroSnake;
+}
+
+bool Backend::hasGenericClusterLabels() const {
+    static const QRegularExpression genericRx(QStringLiteral(R"(^Cluster \d+$)"));
+    for (const auto &c : m_clusters) {
+        if (genericRx.match(c.label).hasMatch())
+            return true;
+    }
+    return false;
+}
+
+void Backend::upgradeClusterLabelsIfReady() {
+    if (!m_modelReady || m_indexing || m_clusters.empty() || !hasGenericClusterLabels())
+        return;
+    nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
+    QString err;
+    if (indexer.relabelClustersFromEmbeddings(m_rootDir, m_embeddingMode, err)) {
+        reloadLibraryFromStore(false);
+    }
+}
+
+void Backend::reloadLibraryFromStore(bool allowAutoLayout) {
     m_items = m_store.loadAll(m_rootDir);
     if (m_rootDir.isEmpty() && !m_items.empty()) {
-        m_rootDir = m_items.front().folder;
+        m_rootDir = longestCommonDirectory(m_items);
+        if (!m_rootDir.isEmpty())
+            m_store.setSetting("last_root_dir", m_rootDir);
     }
     m_clusters = m_store.loadClusterSummary(m_rootDir);
     if (m_clusters.empty() && !m_items.empty()) {
         rebuildClustersFallback();
     }
+
+    if (allowAutoLayout && !m_inAutoLayout && !m_indexing && needsAutoLayout()) {
+        m_inAutoLayout = true;
+        nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
+        QString err;
+        if (indexer.recomputeLayout(m_rootDir, m_embeddingMode, err)) {
+            m_items = m_store.loadAll(m_rootDir);
+            m_clusters = m_store.loadClusterSummary(m_rootDir);
+            if (m_clusters.empty() && !m_items.empty())
+                rebuildClustersFallback();
+        }
+        m_inAutoLayout = false;
+    }
+
     if (m_inspectedIndex >= static_cast<int>(m_items.size()))
         m_inspectedIndex = -1;
 

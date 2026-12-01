@@ -85,6 +85,12 @@ ApplicationWindow {
         onActivated: viewport.resetCamera()
     }
     Shortcut {
+        sequence: "L"
+        context: Qt.ApplicationShortcut
+        enabled: !win.textInputFocused
+        onActivated: backend.recomputeLayoutNow()
+    }
+    Shortcut {
         sequence: "F"
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused

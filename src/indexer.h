@@ -27,6 +27,7 @@ struct IndexProgress {
     int indexed = 0;
     int skipped = 0;
     int failed = 0;
+    bool layoutUpdated = false;
     QString currentFile;
     QString stage;
 };
@@ -56,6 +57,10 @@ public:
 
     // Recomputes 3D UMAP layout, GMM+AIC clusters + labels, and 4D snake section paths.
     bool recomputeLayout(const QString &rootDir, const QString &embeddingMode, QString &errorOut);
+
+    // Upgrades generic "Cluster N" labels to zero-shot semantic labels once Clipstral is loaded,
+    // without moving any existing 3D coordinates.
+    bool relabelClustersFromEmbeddings(const QString &rootDir, const QString &embeddingMode, QString &errorOut);
 
     static bool isVideoFile(const QString &path);
     static bool isImageFile(const QString &path);

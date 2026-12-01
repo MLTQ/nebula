@@ -229,6 +229,88 @@ private slots:
         QCOMPARE(translator.translate("Main", "%n items", nullptr, 5), QString("%n elementer"));
     }
 
+    void startupAutoLaysOutZeroPositionLibraryAcrossSubfolders() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("videos/sub_a");
+        QDir(dir.path()).mkpath("videos/sub_b");
+        const QString dbPath = dir.filePath("unlaid_out.db");
+
+        // Simulate an interrupted indexing run: 12 items across subfolders, all with valid
+        // 1024-dim embeddings and 4D snake sections, but stuck at (0,0,0) with cluster_id = -1.
+        {
+            nebula::MediaStore store;
+            QString err;
+            QVERIFY(store.open(dbPath, err));
+
+            constexpr int D = nebula::ClipstralEngine::kEmbedDim;
+            std::mt19937 rng(99);
+            std::normal_distribution<float> noise(0.0f, 0.04f);
+
+            for (int i = 0; i < 12; ++i) {
+                nebula::MediaItem it;
+                const QString sub = (i < 4) ? "videos/sub_a" : (i < 8 ? "videos" : "videos/sub_b");
+                it.folder = dir.filePath(sub);
+                it.filename = QString("clip_%1.mp4").arg(i);
+                it.path = it.folder + "/" + it.filename;
+                it.mtime = 1700000000 + i;
+                it.sizeBytes = 4096 + i;
+                it.durationSec = 60.0;
+                it.mediaType = "video";
+
+                // 3 distinct semantic directions
+                int grp = i / 4;
+                std::vector<float> emb(D, 0.0f);
+                emb[grp * 3] = 1.0f;
+                double norm = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    emb[d] += noise(rng);
+                    norm += double(emb[d]) * double(emb[d]);
+                }
+                norm = std::sqrt(norm);
+                for (float &v : emb)
+                    v = float(v / norm);
+                it.visualEmbed = emb;
+                it.combinedEmbed = emb;
+                // Deliberately left at (0,0,0), clusterId = -1
+
+                for (int s = 0; s < 4; ++s) {
+                    nebula::VideoSection sec;
+                    sec.sectionIndex = s;
+                    sec.startSec = s * 15.0;
+                    sec.endSec = (s + 1) * 15.0;
+                    sec.visualEmbed = emb;
+                    sec.combinedEmbed = emb;
+                    sec.semanticLabel = "Test";
+                    it.sections.push_back(std::move(sec));
+                }
+                QVERIFY(store.upsertItem(it) > 0);
+            }
+        }
+
+        // Opening Backend on that DB must automatically detect the (0,0,0) pile, derive the
+        // common root (<tmp>/videos), compute non-zero 3D UMAP + GMM-AIC clusters + 4D snakes!
+        FakeFilePicker picker;
+        Backend backend(dbPath, dir.filePath("missing_model"), &picker);
+
+        QCOMPARE(backend.rootDir(), QDir::cleanPath(dir.filePath("videos")));
+        QCOMPARE(backend.itemCount(), 12);
+        QVERIFY(!backend.clusters().empty());
+
+        int nonZeroItems = 0;
+        int nonZeroSections = 0;
+        for (const auto &it : backend.items()) {
+            if (std::fabs(it.posX) > 1e-4f || std::fabs(it.posY) > 1e-4f || std::fabs(it.posZ) > 1e-4f)
+                ++nonZeroItems;
+            QVERIFY(it.clusterId >= 0);
+            for (const auto &sec : it.sections) {
+                if (std::fabs(sec.posX) > 1e-4f || std::fabs(sec.posY) > 1e-4f || std::fabs(sec.posZ) > 1e-4f)
+                    ++nonZeroSections;
+            }
+        }
+        QCOMPARE(nonZeroItems, 12);
+        QCOMPARE(nonZeroSections, 48);
+    }
+
 private:
     static void write(const QString &path, const QByteArray &contents) {
         QFile file(path);

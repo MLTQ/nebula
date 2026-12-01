@@ -150,6 +150,7 @@ public:
     Q_INVOKABLE void openDirectory(const QString &dirPath, bool startIndexIfEmpty = true);
     Q_INVOKABLE void startIndexing(bool forceReindex = false);
     Q_INVOKABLE void cancelIndexing();
+    Q_INVOKABLE void recomputeLayoutNow();
     Q_INVOKABLE void clearSearch();
     Q_INVOKABLE void openMedia(int index, double startSecOverride = -1.0);
     Q_INVOKABLE void openMediaById(qint64 mediaId, double startSecOverride = -1.0);
@@ -200,7 +201,10 @@ signals:
     void statusBannerChanged();
 
 private:
-    void reloadLibraryFromStore();
+    void reloadLibraryFromStore(bool allowAutoLayout = true);
+    bool needsAutoLayout() const;
+    bool hasGenericClusterLabels() const;
+    void upgradeClusterLabelsIfReady();
     void rebuildClustersFallback();
     void recomputeSearchScores();
     void refreshHoveredInfo();
@@ -260,4 +264,5 @@ private:
 
     QString m_statusBanner;
     bool m_statusIsError = false;
+    bool m_inAutoLayout = false;
 };
