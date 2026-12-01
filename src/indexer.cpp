@@ -25,15 +25,6 @@ namespace nebula {
 
 namespace {
 
-float dotVec(const std::vector<float> &a, const std::vector<float> &b) {
-    if (a.size() != b.size() || a.empty())
-        return 0.0f;
-    float s = 0.0f;
-    for (size_t i = 0; i < a.size(); ++i)
-        s += a[i] * b[i];
-    return s;
-}
-
 std::vector<float> normalizeVec(const std::vector<float> &v) {
     if (v.empty())
         return {};
@@ -98,73 +89,10 @@ QString findTool(const QString &name) {
     return {};
 }
 
-const QStringList &semanticConceptVocabulary() {
-    static const QStringList concepts = {
-        "Bigfoot & Cryptids",
-        "Forest & Wilderness",
-        "Podcast & Studio Talk",
-        "Cooking & Food",
-        "Baking & Sourdough",
-        "Coffee & Espresso",
-        "Ocean & Sailing",
-        "Underwater & Coral Reef",
-        "Coding & GPU Kernels",
-        "Linux & Desktop Setup",
-        "Rocket & Spaceflight",
-        "Deep Space & Astronomy",
-        "Mountains & Hiking",
-        "City & Street Scene",
-        "Music & Live Concert",
-        "Cars & Motorsport",
-        "Wildlife & Animals",
-        "Sports & Fitness",
-        "Movies & Animation",
-        "News & Commentary",
-        "Tutorials & Education",
-        "Comedy & Sketches",
-        "History & Documentary",
-        "Art & Visual Design",
-        "Science & Engineering",
-        "Travel & Scenery",
-        "Gaming & Esports",
-        "Mystery & Paranormal",
-        "Sunset & Landscape",
-        "Screen Recording & UI"
-    };
-    return concepts;
-}
-
 } // namespace
 
 MediaIndexer::MediaIndexer(ClipstralEngine &engine, BpeTokenizer &tokenizer, MediaStore &store)
-    : m_engine(engine), m_tokenizer(tokenizer), m_store(store) {}
-
-void MediaIndexer::ensureConceptBank() {
-    if (!m_concepts.empty() || !m_engine.isLoaded() || !m_tokenizer.isLoaded())
-        return;
-    const auto &vocab = semanticConceptVocabulary();
-    m_concepts.reserve(vocab.size());
-    for (const QString &label : vocab) {
-        auto emb = m_engine.encodeText(m_tokenizer.encode(label));
-        if (emb.size() == ClipstralEngine::kEmbedDim)
-            m_concepts.push_back({label, std::move(emb)});
-    }
-}
-
-std::pair<QString, float> MediaIndexer::bestConceptLabel(const std::vector<float> &embed) const {
-    if (m_concepts.empty() || embed.size() != ClipstralEngine::kEmbedDim)
-        return {"Section", 0.0f};
-    int bestIdx = 0;
-    float bestSim = -2.0f;
-    for (int i = 0; i < static_cast<int>(m_concepts.size()); ++i) {
-        float s = dotVec(embed, m_concepts[i].embed);
-        if (s > bestSim) {
-            bestSim = s;
-            bestIdx = i;
-        }
-    }
-    return {m_concepts[bestIdx].label, std::max(0.0f, bestSim)};
-}
+    : m_engine(engine), m_tokenizer(tokenizer), m_store(store), m_labeler(&engine, &tokenizer, &store) {}
 
 bool MediaIndexer::isVideoFile(const QString &path) {
     static const QStringList exts = {"mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "flv", "wmv", "mpg", "mpeg"};
@@ -624,7 +552,7 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         return false;
     }
 
-    ensureConceptBank();
+    m_labeler.ensureTaxonomyLoaded();
 
     QStringList files;
     QDirIterator it(root.absolutePath(), QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
@@ -828,7 +756,7 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
                     sec.combinedEmbed = sec.visualEmbed;
                 }
 
-                auto [lbl, sc] = bestConceptLabel(sec.combinedEmbed);
+                auto [lbl, sc] = m_labeler.labelSectionOffline(sec, sec.combinedEmbed);
                 sec.semanticLabel = lbl;
                 sec.labelScore = sc;
                 item.sections.push_back(std::move(sec));
@@ -865,7 +793,7 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
     if (items.empty())
         return true;
 
-    ensureConceptBank();
+    m_labeler.ensureTaxonomyLoaded();
 
     constexpr int D = ClipstralEngine::kEmbedDim;
     const int n = static_cast<int>(items.size());
@@ -894,52 +822,42 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
     // Gaussian Mixture Model with Akaike Information Criterion (AIC) automatic cluster selection!
     auto gmm = clusterEmbeddingsGmmAic(flat, n, D, 0);
 
-    // Zero-shot label each GMM cluster centroid cleanly
-    std::vector<QString> clusterNames(static_cast<size_t>(std::max(gmm.numClusters, 1)));
-    QSet<QString> usedLabels;
-    for (int c = 0; c < gmm.numClusters; ++c) {
-        if (!m_concepts.empty() && c < static_cast<int>(gmm.centroids.size())) {
-            int bestIdx = -1;
-            float bestSim = -2.0f;
-            for (int t = 0; t < static_cast<int>(m_concepts.size()); ++t) {
-                float s = dotVec(gmm.centroids[c], m_concepts[t].embed);
-                if (s > bestSim && !usedLabels.contains(m_concepts[t].label)) {
-                    bestSim = s;
-                    bestIdx = t;
-                }
-            }
-            if (bestIdx >= 0 && bestSim > 0.14f) {
-                clusterNames[c] = m_concepts[bestIdx].label;
-                usedLabels.insert(m_concepts[bestIdx].label);
-            } else {
-                clusterNames[c] = QString("Cluster %1").arg(c + 1);
-            }
-        } else {
-            clusterNames[c] = QString("Cluster %1").arg(c + 1);
-        }
-    }
-
-    std::vector<float> px(n), py(n), pz(n);
-    std::vector<QString> itemClusterLabels(n);
     std::vector<ClusterInfo> summary(static_cast<size_t>(gmm.numClusters));
     for (int c = 0; c < gmm.numClusters; ++c) {
         summary[c].clusterId = c;
-        summary[c].label = clusterNames[c];
+        summary[c].label = QString("Cluster %1").arg(c + 1);
         summary[c].aicScore = gmm.bestAic;
     }
 
+    std::vector<float> px(n), py(n), pz(n);
     for (int i = 0; i < n; ++i) {
         px[i] = coords[i][0];
         py[i] = coords[i][1];
         pz[i] = coords[i][2];
         int c = gmm.assignments[i];
-        itemClusterLabels[i] = (c >= 0 && c < gmm.numClusters) ? clusterNames[c] : QString("Unsorted");
+        items[i].clusterId = c;
         if (c >= 0 && c < gmm.numClusters) {
             summary[c].memberCount++;
             summary[c].centerX += px[i];
             summary[c].centerY += py[i];
             summary[c].centerZ += pz[i];
         }
+    }
+
+    // Tier 1 (c-TF-IDF + Clipstral reranking) + Tier 2 (~220 fine-grained taxonomy) cluster labels!
+    auto offlineLabels = m_labeler.labelClustersOffline(items, summary, embeddingMode);
+    std::vector<QString> clusterNames(static_cast<size_t>(std::max(gmm.numClusters, 1)));
+    for (const auto &r : offlineLabels) {
+        if (r.clusterId >= 0 && r.clusterId < static_cast<int>(summary.size())) {
+            summary[r.clusterId].label = r.label;
+            clusterNames[r.clusterId] = r.label;
+        }
+    }
+
+    std::vector<QString> itemClusterLabels(n);
+    for (int i = 0; i < n; ++i) {
+        int c = gmm.assignments[i];
+        itemClusterLabels[i] = (c >= 0 && c < gmm.numClusters) ? clusterNames[c] : QString("Unsorted");
     }
 
     for (auto &ci : summary) {
@@ -992,86 +910,98 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
     return true;
 }
 
-bool MediaIndexer::relabelClustersFromEmbeddings(const QString &rootDir,
-                                                 const QString &embeddingMode,
-                                                 QString &errorOut) {
-    if (!m_engine.isLoaded() || !m_tokenizer.isLoaded())
-        return false;
+bool MediaIndexer::relabelClustersFromEmbeddings(
+    const QString &rootDir,
+    const QString &embeddingMode,
+    QString &errorOut,
+    const LlmConfig *llmCfg,
+    std::atomic<bool> *cancelFlag,
+    const std::function<void(int done, int total, const QString &label)> &onStep) {
 
     auto items = m_store.loadAll(rootDir);
     auto clusters = m_store.loadClusterSummary(rootDir);
     if (items.empty() || clusters.empty())
         return false;
 
-    ensureConceptBank();
-    if (m_concepts.empty())
-        return false;
+    m_labeler.ensureTaxonomyLoaded();
 
+    std::atomic<bool> localCancel{false};
+    std::atomic<bool> &cf = cancelFlag ? *cancelFlag : localCancel;
+
+    auto persistClusterNames = [&](const std::vector<ClusterInfo> &cls) {
+        QHash<int, QString> nameById;
+        for (const auto &c : cls)
+            nameById.insert(c.clusterId, c.label);
+
+        const int n = static_cast<int>(items.size());
+        std::vector<int64_t> ids(n);
+        std::vector<float> px(n), py(n), pz(n), probs(n);
+        std::vector<int> cids(n);
+        std::vector<QString> clbls(n);
+        for (int i = 0; i < n; ++i) {
+            ids[i] = items[i].id;
+            px[i] = items[i].posX;
+            py[i] = items[i].posY;
+            pz[i] = items[i].posZ;
+            cids[i] = items[i].clusterId;
+            probs[i] = items[i].clusterProb;
+            clbls[i] = nameById.value(items[i].clusterId, items[i].clusterLabel);
+        }
+        m_store.updateLayoutAndClusters(ids, px, py, pz, cids, probs, clbls);
+        double aic = cls.empty() ? 0.0 : cls.front().aicScore;
+        m_store.saveClusterSummary(rootDir, aic, cls);
+    };
+
+    // Upgrade 4D-snake section labels using the ~220 fine-grained visual taxonomy + transcript keywords
     constexpr int D = ClipstralEngine::kEmbedDim;
-    QHash<int, std::vector<float>> centroids;
+    std::vector<int64_t> secIds;
+    std::vector<QString> secLabels;
+    std::vector<float> secScores;
     for (const auto &it : items) {
-        if (it.clusterId < 0)
-            continue;
-        const std::vector<float> *src = &it.combinedEmbed;
-        if (embeddingMode == "visual" && it.visualEmbed.size() == D)
-            src = &it.visualEmbed;
-        else if (embeddingMode == "transcript" && it.textEmbed.size() == D)
-            src = &it.textEmbed;
-        else if (src->size() != D && it.visualEmbed.size() == D)
-            src = &it.visualEmbed;
-        if (src->size() != D)
-            continue;
-        auto &acc = centroids[it.clusterId];
-        if (acc.empty())
-            acc.assign(D, 0.0f);
-        for (int d = 0; d < D; ++d)
-            acc[d] += (*src)[d];
-    }
-
-    QSet<QString> usedLabels;
-    QHash<int, QString> newNames;
-    for (auto &ci : clusters) {
-        auto itCent = centroids.find(ci.clusterId);
-        if (itCent != centroids.end() && !itCent.value().empty()) {
-            auto normCent = normalizeVec(itCent.value());
-            int bestIdx = -1;
-            float bestSim = -2.0f;
-            for (int t = 0; t < static_cast<int>(m_concepts.size()); ++t) {
-                float s = dotVec(normCent, m_concepts[t].embed);
-                if (s > bestSim && !usedLabels.contains(m_concepts[t].label)) {
-                    bestSim = s;
-                    bestIdx = t;
-                }
-            }
-            if (bestIdx >= 0 && bestSim > 0.14f) {
-                ci.label = m_concepts[bestIdx].label;
-                usedLabels.insert(ci.label);
+        for (const auto &sec : it.sections) {
+            const auto &secEmb = (embeddingMode == "visual" && sec.visualEmbed.size() == D) ? sec.visualEmbed
+                               : (embeddingMode == "transcript" && sec.textEmbed.size() == D) ? sec.textEmbed
+                               : (sec.combinedEmbed.size() == D ? sec.combinedEmbed : sec.visualEmbed);
+            if (secEmb.size() == D) {
+                auto [lbl, sc] = m_labeler.labelSectionOffline(sec, secEmb);
+                secIds.push_back(sec.id);
+                secLabels.push_back(lbl);
+                secScores.push_back(sc);
             }
         }
-        newNames.insert(ci.clusterId, ci.label);
+    }
+    if (!secIds.empty())
+        m_store.updateSectionLabels(secIds, secLabels, secScores);
+
+    std::vector<ClusterLabelResult> labeled;
+    if (llmCfg && llmCfg->enabled) {
+        labeled = m_labeler.labelClustersWithLlm(
+            items, clusters, embeddingMode, *llmCfg, cf,
+            [&](int done, int total, const ClusterLabelResult &latest) {
+                for (auto &c : clusters) {
+                    if (c.clusterId == latest.clusterId) {
+                        c.label = latest.label;
+                        break;
+                    }
+                }
+                persistClusterNames(clusters);
+                if (onStep)
+                    onStep(done, total, latest.label);
+            });
+    } else {
+        labeled = m_labeler.labelClustersOffline(items, clusters, embeddingMode);
     }
 
-    const int n = static_cast<int>(items.size());
-    std::vector<int64_t> ids(n);
-    std::vector<float> px(n), py(n), pz(n), probs(n);
-    std::vector<int> cids(n);
-    std::vector<QString> clbls(n);
-    for (int i = 0; i < n; ++i) {
-        ids[i] = items[i].id;
-        px[i] = items[i].posX;
-        py[i] = items[i].posY;
-        pz[i] = items[i].posZ;
-        cids[i] = items[i].clusterId;
-        probs[i] = items[i].clusterProb;
-        clbls[i] = newNames.value(items[i].clusterId, items[i].clusterLabel);
+    for (const auto &r : labeled) {
+        for (auto &c : clusters) {
+            if (c.clusterId == r.clusterId) {
+                c.label = r.label;
+                break;
+            }
+        }
     }
-
-    if (!m_store.updateLayoutAndClusters(ids, px, py, pz, cids, probs, clbls)) {
-        errorOut = "Failed to save relabeled clusters to SQLite";
-        return false;
-    }
-    double aic = clusters.empty() ? 0.0 : clusters.front().aicScore;
-    m_store.saveClusterSummary(rootDir, aic, clusters);
+    persistClusterNames(clusters);
+    (void)errorOut;
     return true;
 }
 

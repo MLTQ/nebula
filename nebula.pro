@@ -1,4 +1,4 @@
-QT += core gui qml quick quickcontrols2 opengl dbus
+QT += core gui network qml quick quickcontrols2 opengl dbus
 
 CONFIG += c++17 release
 TARGET = nebula
@@ -14,6 +14,7 @@ HEADERS += \
     src/clipstral_cuda.h \
     src/filepicker.h \
     src/indexer.h \
+    src/labeler.h \
     src/media_store.h \
     src/nebula_viewport.h \
     src/organizer.h \
@@ -27,6 +28,7 @@ SOURCES += \
     src/backend.cpp \
     src/bpe_tokenizer.cpp \
     src/indexer.cpp \
+    src/labeler.cpp \
     src/media_store.cpp \
     src/nebula_viewport.cpp \
     src/organizer.cpp \

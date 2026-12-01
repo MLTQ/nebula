@@ -80,6 +80,14 @@ Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *pic
     if (!m_store.open(m_dbPath, dbErr)) {
         setBanner(tr("Failed to open library database: %1").arg(dbErr), true);
     } else {
+        // Restore persisted LLM labeling configuration (with NEBULA_LLM_URL env fallback)
+        const QString envUrl = qEnvironmentVariable("NEBULA_LLM_URL");
+        m_llmConfig.enabled = (m_store.getSetting("llm_enabled", envUrl.isEmpty() ? "0" : "1") == "1");
+        m_llmConfig.endpoint = m_store.getSetting("llm_endpoint", envUrl.isEmpty() ? "http://127.0.0.1:8080/v1" : envUrl);
+        m_llmConfig.model = m_store.getSetting("llm_model", qEnvironmentVariable("NEBULA_LLM_MODEL"));
+        m_llmConfig.apiKey = m_store.getSetting("llm_api_key", qEnvironmentVariable("NEBULA_LLM_API_KEY"));
+        m_llmConfig.useVision = (m_store.getSetting("llm_use_vision", "1") != "0");
+
         const QString savedRoot = m_store.getSetting("last_root_dir");
         if (!savedRoot.isEmpty() && QFileInfo::exists(savedRoot) && QFileInfo(savedRoot).isDir())
             m_rootDir = QDir::cleanPath(savedRoot);
@@ -89,8 +97,11 @@ Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *pic
 
 Backend::~Backend() {
     m_cancelIndex.store(true);
+    m_cancelLabel.store(true);
     if (m_workerThread.joinable())
         m_workerThread.join();
+    if (m_labelThread.joinable())
+        m_labelThread.join();
     if (m_loaderThread.joinable())
         m_loaderThread.join();
 }
@@ -291,6 +302,8 @@ void Backend::startIndexing(bool forceReindex) {
                               .arg(m_items.size())
                               .arg(m_clusters.size()),
                           false);
+                if (m_llmConfig.enabled && !m_clusters.empty())
+                    relabelClustersAsync(true);
             } else if (err != "Cancelled") {
                 setBanner(tr("Indexing failed: %1").arg(err), true);
             } else {
@@ -358,6 +371,188 @@ void Backend::clearCache() {
     emit searchResultsChanged();
     refreshHoveredInfo();
     setBanner(tr("Library cache cleared. Pick a media folder to index."), false);
+}
+
+void Backend::setLlmEnabled(bool enabled) {
+    if (m_llmConfig.enabled == enabled)
+        return;
+    m_llmConfig.enabled = enabled;
+    m_store.setSetting("llm_enabled", enabled ? "1" : "0");
+    emit llmConfigChanged();
+}
+
+void Backend::setLlmEndpoint(const QString &endpoint) {
+    const QString trimmed = endpoint.trimmed();
+    if (m_llmConfig.endpoint == trimmed)
+        return;
+    m_llmConfig.endpoint = trimmed;
+    m_llmConnected = false;
+    m_store.setSetting("llm_endpoint", trimmed);
+    emit llmConfigChanged();
+}
+
+void Backend::setLlmModel(const QString &model) {
+    const QString trimmed = model.trimmed();
+    if (m_llmConfig.model == trimmed)
+        return;
+    m_llmConfig.model = trimmed;
+    m_store.setSetting("llm_model", trimmed);
+    emit llmConfigChanged();
+}
+
+void Backend::setLlmApiKey(const QString &apiKey) {
+    if (m_llmConfig.apiKey == apiKey)
+        return;
+    m_llmConfig.apiKey = apiKey;
+    m_store.setSetting("llm_api_key", apiKey);
+    emit llmConfigChanged();
+}
+
+void Backend::setLlmUseVision(bool useVision) {
+    if (m_llmConfig.useVision == useVision)
+        return;
+    m_llmConfig.useVision = useVision;
+    m_store.setSetting("llm_use_vision", useVision ? "1" : "0");
+    emit llmConfigChanged();
+}
+
+void Backend::testLlmConnection() {
+    if (m_relabeling)
+        return;
+    if (m_labelThread.joinable())
+        m_labelThread.join();
+
+    m_llmStatus = tr("Testing connection...");
+    emit llmConfigChanged();
+
+    const nebula::LlmConfig cfg = m_llmConfig;
+    m_labelThread = std::thread([this, cfg]() {
+        auto res = nebula::SemanticLabeler::testLlmConnection(cfg);
+        QMetaObject::invokeMethod(this, [this, res]() {
+            m_llmConnected = res.ok;
+            m_llmAvailableModels = res.availableModels;
+            if (res.ok) {
+                if (m_llmConfig.model.trimmed().isEmpty() && !res.detectedModel.isEmpty() && res.detectedModel != "default") {
+                    m_llmConfig.model = res.detectedModel;
+                    m_store.setSetting("llm_model", m_llmConfig.model);
+                }
+                m_llmStatus = tr("Connected · %1 (%2 ms)")
+                                  .arg(res.detectedModel)
+                                  .arg(int(std::llround(res.latencyMs)));
+            } else {
+                m_llmStatus = tr("Connection failed: %1").arg(res.error);
+            }
+            emit llmConfigChanged();
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Backend::relabelClustersAsync(bool useLlm) {
+    if (m_indexing || m_relabeling) {
+        setBanner(tr("Finish indexing or relabeling first."), false);
+        return;
+    }
+    if (m_items.empty() || m_clusters.empty()) {
+        setBanner(tr("No clusters to label yet."), false);
+        return;
+    }
+    if (m_labelThread.joinable())
+        m_labelThread.join();
+
+    m_cancelLabel.store(false);
+    m_relabeling = true;
+    emit relabelingChanged();
+
+    const QString rootDir = m_rootDir;
+    const QString embMode = m_embeddingMode;
+    nebula::LlmConfig cfg = m_llmConfig;
+    cfg.enabled = useLlm && m_llmConfig.enabled;
+
+    setBanner(cfg.enabled ? tr("Labeling clusters with local LLM...") : tr("Computing fine-grained TF-IDF & visual labels..."), false);
+
+    m_labelThread = std::thread([this, rootDir, embMode, cfg]() {
+        nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
+        QString err;
+        int labeledCount = 0;
+        bool ok = indexer.relabelClustersFromEmbeddings(
+            rootDir, embMode, err, cfg.enabled ? &cfg : nullptr, &m_cancelLabel,
+            [this, &labeledCount](int done, int total, const QString &latestLabel) {
+                labeledCount = done;
+                QMetaObject::invokeMethod(this, [this, done, total, latestLabel]() {
+                    reloadLibraryFromStore(false);
+                    setBanner(tr("AI labeling cluster %1/%2: %3").arg(done).arg(total).arg(latestLabel), false);
+                }, Qt::QueuedConnection);
+            });
+
+        QMetaObject::invokeMethod(this, [this, ok, err, cfg, labeledCount]() {
+            m_relabeling = false;
+            emit relabelingChanged();
+            reloadLibraryFromStore(false);
+            if (m_cancelLabel.load()) {
+                setBanner(tr("Relabeling cancelled."), false);
+            } else if (ok) {
+                if (cfg.enabled && labeledCount > 0) {
+                    m_llmConnected = true;
+                    m_llmStatus = tr("Labeled %1 clusters via LLM").arg(labeledCount);
+                    emit llmConfigChanged();
+                    setBanner(tr("Upgraded %1 clusters with fine-grained AI labels.").arg(m_clusters.size()), false);
+                } else {
+                    setBanner(tr("Upgraded %1 clusters & 4D snakes with c-TF-IDF + fine-grained taxonomy.").arg(m_clusters.size()), false);
+                }
+            } else {
+                setBanner(tr("Relabeling failed: %1").arg(err), true);
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Backend::relabelInspectedSnakeWithLlm() {
+    if (m_relabeling || m_indexing)
+        return;
+    if (m_inspectedIndex < 0 || m_inspectedIndex >= static_cast<int>(m_items.size()))
+        return;
+    if (!m_llmConfig.enabled) {
+        setBanner(tr("Enable a local LLM endpoint in AI Labels first."), false);
+        return;
+    }
+    if (m_labelThread.joinable())
+        m_labelThread.join();
+
+    const nebula::MediaItem itemCopy = m_items[m_inspectedIndex];
+    const nebula::LlmConfig cfg = m_llmConfig;
+    m_cancelLabel.store(false);
+    m_relabeling = true;
+    emit relabelingChanged();
+    setBanner(tr("AI labeling %1 sections for %2...").arg(itemCopy.sections.size()).arg(itemCopy.filename), false);
+
+    m_labelThread = std::thread([this, itemCopy, cfg]() {
+        nebula::SemanticLabeler labeler(&m_engine, &m_tokenizer, &m_store);
+        std::vector<QString> newLabels;
+        QString err;
+        bool ok = labeler.labelVideoSectionsWithLlm(itemCopy, cfg, newLabels, err, m_cancelLabel);
+        if (ok && newLabels.size() == itemCopy.sections.size()) {
+            std::vector<int64_t> secIds;
+            secIds.reserve(itemCopy.sections.size());
+            for (const auto &s : itemCopy.sections)
+                secIds.push_back(s.id);
+            m_store.updateSectionLabels(secIds, newLabels);
+        }
+
+        QMetaObject::invokeMethod(this, [this, ok, err, fname = itemCopy.filename]() {
+            m_relabeling = false;
+            emit relabelingChanged();
+            if (ok) {
+                reloadLibraryFromStore(false);
+                setBanner(tr("Updated 4D snake chapter labels for %1.").arg(fname), false);
+            } else if (!m_cancelLabel.load()) {
+                setBanner(tr("AI section labeling failed: %1").arg(err), true);
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Backend::cancelRelabeling() {
+    m_cancelLabel.store(true);
 }
 
 void Backend::setSearchQuery(const QString &query) {
@@ -1099,12 +1294,10 @@ bool Backend::hasGenericClusterLabels() const {
 }
 
 void Backend::upgradeClusterLabelsIfReady() {
-    if (!m_modelReady || m_indexing || m_clusters.empty() || !hasGenericClusterLabels())
+    if (!m_modelReady || m_indexing || m_relabeling || m_clusters.empty())
         return;
-    nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
-    QString err;
-    if (indexer.relabelClustersFromEmbeddings(m_rootDir, m_embeddingMode, err)) {
-        reloadLibraryFromStore(false);
+    if (hasGenericClusterLabels()) {
+        relabelClustersAsync(m_llmConfig.enabled);
     }
 }
 

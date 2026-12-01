@@ -1,4 +1,5 @@
 #include "organizer.h"
+#include "labeler.h"
 #include "umap_cuda.h"
 
 #include <QDir>
@@ -21,32 +22,6 @@ float dotVec(const std::vector<float> &a, const std::vector<float> &b) {
     for (size_t i = 0; i < a.size(); ++i)
         s += a[i] * b[i];
     return s;
-}
-
-const QStringList &defaultTopicBank() {
-    static const QStringList topics = {
-        "Podcasts & Interviews",
-        "Nature & Wildlife",
-        "Cryptids & Mysteries",
-        "Cooking & Food",
-        "Coding & Technology",
-        "Gaming & Esports",
-        "Music & Concerts",
-        "Travel & Cities",
-        "Sports & Fitness",
-        "Cars & Vehicles",
-        "Science & Space",
-        "Movies & Animation",
-        "News & Commentary",
-        "Tutorials & Education",
-        "Comedy & Sketches",
-        "Vlogs & Lifestyle",
-        "Art & Design",
-        "History & Documentaries",
-        "Pets & Animals",
-        "Screen Recordings"
-    };
-    return topics;
 }
 
 void removeEmptyParentDirs(const QString &filePath, const QString &stopAtDir) {
@@ -183,37 +158,48 @@ MovePlan Organizer::planAutoClusters(const std::vector<MediaItem> &items,
     if (cl.numClusters <= 0)
         return plan;
 
-    // Label each cluster centroid via zero-shot Clipstral topic scoring when engine is loaded
+    // Reuse existing fine-grained / LLM cluster labels when requestedK == 0 and assignments align,
+    // otherwise generate fine-grained labels via SemanticLabeler (c-TF-IDF + ~220 visual taxonomy).
     std::vector<QString> labels(cl.numClusters);
-    if (m_engine && m_engine->isLoaded() && m_tokenizer && m_tokenizer->isLoaded() &&
-        dim == ClipstralEngine::kEmbedDim) {
-        const auto &topics = defaultTopicBank();
-        std::vector<std::vector<float>> topicEmbeds;
-        topicEmbeds.reserve(topics.size());
-        for (const QString &t : topics)
-            topicEmbeds.push_back(m_engine->encodeText(m_tokenizer->encode(t)));
-
-        QSet<QString> used;
-        for (int c = 0; c < cl.numClusters; ++c) {
-            int bestIdx = -1;
-            float bestSim = -2.0f;
-            for (int t = 0; t < topics.size(); ++t) {
-                float sim = dotVec(cl.centroids[c], topicEmbeds[t]);
-                if (sim > bestSim && !used.contains(topics[t])) {
-                    bestSim = sim;
-                    bestIdx = t;
-                }
+    bool reusedExisting = false;
+    if (requestedK <= 0) {
+        QHash<int, QString> existingByCluster;
+        bool allHaveExisting = true;
+        for (int i = 0; i < n; ++i) {
+            if (items[i].clusterId < 0 || items[i].clusterLabel.trimmed().isEmpty()) {
+                allHaveExisting = false;
+                break;
             }
-            if (bestIdx >= 0 && bestSim > 0.14f) {
-                labels[c] = sanitizeFolderName(topics[bestIdx]);
-                used.insert(topics[bestIdx]);
-            } else {
-                labels[c] = QString("Cluster %1").arg(c + 1);
-            }
+            existingByCluster[items[i].clusterId] = items[i].clusterLabel;
         }
-    } else {
+        if (allHaveExisting && existingByCluster.size() == cl.numClusters) {
+            bool ok = true;
+            for (int c = 0; c < cl.numClusters; ++c) {
+                if (!existingByCluster.contains(c)) { ok = false; break; }
+                labels[c] = sanitizeFolderName(existingByCluster[c]);
+            }
+            reusedExisting = ok;
+        }
+    }
+
+    if (!reusedExisting) {
+        std::vector<MediaItem> labeledItems = items;
+        std::vector<ClusterInfo> clusterInfos(cl.numClusters);
+        for (int c = 0; c < cl.numClusters; ++c)
+            clusterInfos[c].clusterId = c;
+        for (int i = 0; i < n; ++i) {
+            labeledItems[i].clusterId = cl.assignments[i];
+            if (cl.assignments[i] >= 0 && cl.assignments[i] < cl.numClusters)
+                clusterInfos[cl.assignments[i]].memberCount++;
+        }
+        SemanticLabeler labeler(m_engine, m_tokenizer, &m_store);
+        auto res = labeler.labelClustersOffline(labeledItems, clusterInfos, embeddingMode);
         for (int c = 0; c < cl.numClusters; ++c)
             labels[c] = QString("Cluster %1").arg(c + 1);
+        for (const auto &r : res) {
+            if (r.clusterId >= 0 && r.clusterId < cl.numClusters)
+                labels[r.clusterId] = sanitizeFolderName(r.label);
+        }
     }
 
     const QString root = QDir::cleanPath(targetRootDir);

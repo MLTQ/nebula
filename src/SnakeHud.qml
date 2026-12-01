@@ -69,6 +69,31 @@ Rectangle {
             }
 
             Rectangle {
+                visible: backend.llmEnabled
+                height: 26
+                width: aiSecTxt.implicitWidth + 16
+                radius: Math.min(4, theme.radius)
+                color: Qt.rgba(0.15, 0.72, 0.50, 0.20)
+                border.color: Qt.rgba(0.20, 0.83, 0.60, 0.65)
+                border.width: 1
+                opacity: !backend.relabeling ? 1.0 : 0.5
+                Text {
+                    id: aiSecTxt
+                    anchors.centerIn: parent
+                    text: backend.relabeling ? qsTr("AI Labeling...") : qsTr("AI Label Sections")
+                    color: "#6ee7b7"
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: !backend.relabeling
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.relabelInspectedSnakeWithLlm()
+                }
+            }
+
+            Rectangle {
                 height: 26
                 width: playAllTxt.implicitWidth + 18
                 radius: Math.min(4, theme.radius)

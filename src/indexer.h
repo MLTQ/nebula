@@ -2,6 +2,7 @@
 
 #include "bpe_tokenizer.h"
 #include "clipstral_cuda.h"
+#include "labeler.h"
 #include "media_store.h"
 
 #include <QString>
@@ -58,9 +59,15 @@ public:
     // Recomputes 3D UMAP layout, GMM+AIC clusters + labels, and 4D snake section paths.
     bool recomputeLayout(const QString &rootDir, const QString &embeddingMode, QString &errorOut);
 
-    // Upgrades generic "Cluster N" labels to zero-shot semantic labels once Clipstral is loaded,
+    // Upgrades cluster & 4D-snake section labels using the 3-tier SemanticLabeler
+    // (c-TF-IDF + Clipstral reranking, ~220 fine-grained taxonomy, and optional local LLM/VLM)
     // without moving any existing 3D coordinates.
-    bool relabelClustersFromEmbeddings(const QString &rootDir, const QString &embeddingMode, QString &errorOut);
+    bool relabelClustersFromEmbeddings(const QString &rootDir,
+                                       const QString &embeddingMode,
+                                       QString &errorOut,
+                                       const LlmConfig *llmCfg = nullptr,
+                                       std::atomic<bool> *cancelFlag = nullptr,
+                                       const std::function<void(int done, int total, const QString &label)> &onStep = nullptr);
 
     static bool isVideoFile(const QString &path);
     static bool isImageFile(const QString &path);
@@ -68,14 +75,6 @@ public:
     static QString findWhisperModelPath();
 
 private:
-    struct ConceptEntry {
-        QString label;
-        std::vector<float> embed;
-    };
-
-    void ensureConceptBank();
-    std::pair<QString, float> bestConceptLabel(const std::vector<float> &embed) const;
-
     bool probeMedia(const QString &path, double &durationSec, int &width, int &height, bool &hasSubtitles);
     QByteArray extractThumbnail(const QString &path, double seekSec, bool isImage);
     static QByteArray encodeRgbFrameToJpeg(const uint8_t *rgb, int width, int height);
@@ -90,7 +89,7 @@ private:
     ClipstralEngine &m_engine;
     BpeTokenizer &m_tokenizer;
     MediaStore &m_store;
-    std::vector<ConceptEntry> m_concepts;
+    SemanticLabeler m_labeler;
 };
 
 } // namespace nebula

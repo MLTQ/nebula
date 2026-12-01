@@ -60,6 +60,10 @@ bool MediaStore::open(const QString &dbPath, QString &errorOut) {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS concept_cache (
+            label TEXT PRIMARY KEY,
+            embed BLOB NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS media_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT UNIQUE NOT NULL,
@@ -497,6 +501,82 @@ bool MediaStore::updateSectionPositions(const std::vector<int64_t> &sectionIds,
     return execSql("COMMIT;", err);
 }
 
+bool MediaStore::updateSectionLabels(const std::vector<int64_t> &sectionIds,
+                                     const std::vector<QString> &labels,
+                                     const std::vector<float> &scores) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    if (!m_db || sectionIds.empty() || sectionIds.size() != labels.size())
+        return true;
+    QString err;
+    execSql("BEGIN IMMEDIATE;", err);
+    const bool hasScores = (scores.size() == sectionIds.size());
+    const char *sql = hasScores
+        ? "UPDATE video_sections SET semantic_label=?, label_score=? WHERE id=?;"
+        : "UPDATE video_sections SET semantic_label=? WHERE id=?;";
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        execSql("ROLLBACK;", err);
+        return false;
+    }
+    for (size_t i = 0; i < sectionIds.size(); ++i) {
+        sqlite3_reset(stmt);
+        const QByteArray lbl = labels[i].toUtf8();
+        sqlite3_bind_text(stmt, 1, lbl.constData(), lbl.size(), SQLITE_TRANSIENT);
+        if (hasScores) {
+            sqlite3_bind_double(stmt, 2, scores[i]);
+            sqlite3_bind_int64(stmt, 3, sectionIds[i]);
+        } else {
+            sqlite3_bind_int64(stmt, 2, sectionIds[i]);
+        }
+        sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    return execSql("COMMIT;", err);
+}
+
+QHash<QString, std::vector<float>> MediaStore::loadConceptEmbeddings() const {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    QHash<QString, std::vector<float>> out;
+    if (!m_db)
+        return out;
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "SELECT label, embed FROM concept_cache;", -1, &stmt, nullptr) != SQLITE_OK)
+        return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *lbl = sqlite3_column_text(stmt, 0);
+        if (!lbl) continue;
+        auto vec = blobToFloats(sqlite3_column_blob(stmt, 1), sqlite3_column_bytes(stmt, 1));
+        if (!vec.empty())
+            out.insert(QString::fromUtf8(reinterpret_cast<const char *>(lbl)), std::move(vec));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+bool MediaStore::saveConceptEmbeddings(const std::vector<std::pair<QString, std::vector<float>>> &entries) {
+    std::lock_guard<std::recursive_mutex> lock(m_mu);
+    if (!m_db || entries.empty())
+        return true;
+    QString err;
+    execSql("BEGIN IMMEDIATE;", err);
+    sqlite3_stmt *stmt = nullptr;
+    const char *sql = "INSERT INTO concept_cache(label, embed) VALUES(?, ?) "
+                      "ON CONFLICT(label) DO UPDATE SET embed=excluded.embed;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        execSql("ROLLBACK;", err);
+        return false;
+    }
+    for (const auto &e : entries) {
+        const QByteArray lbl = e.first.toUtf8();
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(stmt, 1, lbl.constData(), lbl.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 2, e.second.data(), static_cast<int>(e.second.size() * sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    return execSql("COMMIT;", err);
+}
+
 bool MediaStore::saveClusterSummary(const QString &rootDir, double aicScore, const std::vector<ClusterInfo> &clusters) {
     std::lock_guard<std::recursive_mutex> lock(m_mu);
     if (!m_db)
@@ -737,7 +817,7 @@ bool MediaStore::clearAll() {
         DELETE FROM gmm_clusters;
         DELETE FROM move_entries;
         DELETE FROM move_batches;
-        DELETE FROM app_settings;
+        DELETE FROM app_settings WHERE key = 'last_root_dir';
         COMMIT;
     )SQL";
     if (!execSql(sql, err)) {

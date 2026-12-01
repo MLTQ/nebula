@@ -1,16 +1,21 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <atomic>
 #include <cmath>
 #include <random>
+#include <thread>
 
 #include "backend.h"
 #include "bpe_tokenizer.h"
 #include "clipstral_cuda.h"
 #include "indexer.h"
+#include "labeler.h"
 #include "media_store.h"
 #include "organizer.h"
 #include "theme.h"
@@ -320,6 +325,142 @@ private slots:
         Backend reopened(dbPath, dir.filePath("missing_model"), &picker);
         QCOMPARE(reopened.itemCount(), 0);
         QVERIFY(reopened.rootDir().isEmpty());
+    }
+
+    void threeTierLabelerExtractsFineGrainedOfflineAndLlmLabels() {
+        // Tier 2 taxonomy size & label sanitization checks
+        QVERIFY(nebula::SemanticLabeler::fineGrainedTaxonomy().size() >= 200);
+        QCOMPARE(nebula::SemanticLabeler::cleanLlmLabel("<think>Let me analyze...</think>\n\"Blender Geometry Nodes.\""),
+                 QString("Blender Geometry Nodes"));
+        QCOMPARE(nebula::SemanticLabeler::cleanLlmLabel("1. Title: Pacific Northwest Sasquatch!"),
+                 QString("Pacific Northwest Sasquatch"));
+
+        // Tier 1 c-TF-IDF distinctive keyphrase extraction across 3 topic clusters
+        std::vector<nebula::MediaItem> items;
+        auto addItem = [&](int id, int cid, const QString &fname, const QString &transcript) {
+            nebula::MediaItem it;
+            it.id = id;
+            it.clusterId = cid;
+            it.filename = fname;
+            it.path = "/tmp/" + fname;
+            it.folder = "/tmp";
+            it.transcriptPreview = transcript;
+            nebula::TranscriptChunk ch;
+            ch.text = transcript;
+            it.chunks.push_back(ch);
+            items.push_back(std::move(it));
+        };
+
+        addItem(1, 0, "blender_geometry_nodes_trees.mp4", "Procedural geometry nodes instancing foliage in Blender shader editor.");
+        addItem(2, 0, "blender_geometry_nodes_water.mp4", "Using geometry nodes simulation zones and Blender procedural meshes.");
+        addItem(3, 1, "sasquatch_olympic_peninsula.mp4", "Eyewitness sasquatch tracks discovered near Olympic Peninsula creek.");
+        addItem(4, 1, "bigfoot_thermal_expedition.mp4", "Thermal camera footage of sasquatch vocalizations in Olympic Peninsula woods.");
+        addItem(5, 2, "sourdough_hydration_crumb.mp4", "High hydration sourdough starter levain bulk fermentation and Dutch oven bake.");
+        addItem(6, 2, "artisan_sourdough_scoring.mp4", "Cold proofed sourdough boule scoring technique for open crumb fermentation.");
+
+        auto phrases = nebula::SemanticLabeler::extractClusterKeyphrases(items, 8);
+        QVERIFY(!phrases[0].isEmpty());
+        QVERIFY(!phrases[1].isEmpty());
+        QVERIFY(!phrases[2].isEmpty());
+        QVERIFY(phrases[0].join(" ").contains("geometry") || phrases[0].join(" ").contains("blender"));
+        QVERIFY(phrases[1].join(" ").contains("sasquatch") || phrases[1].join(" ").contains("peninsula"));
+        QVERIFY(phrases[2].join(" ").contains("sourdough") || phrases[2].join(" ").contains("fermentation"));
+
+        std::vector<nebula::ClusterInfo> clusters(3);
+        for (int c = 0; c < 3; ++c) {
+            clusters[c].clusterId = c;
+            clusters[c].memberCount = 2;
+        }
+        nebula::SemanticLabeler offlineLabeler;
+        auto offlineRes = offlineLabeler.labelClustersOffline(items, clusters);
+        QCOMPARE(static_cast<int>(offlineRes.size()), 3);
+        for (const auto &r : offlineRes) {
+            QVERIFY(!r.label.startsWith("Cluster "));
+            QVERIFY(r.label.size() >= 4);
+        }
+
+        // Tier 3 end-to-end mock OpenAI-compatible HTTP server (GET /v1/models + POST /v1/chat/completions)
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const quint16 port = server.serverPort();
+
+        int chatCalls = 0;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &chatCalls]() {
+                    QByteArray req = sock->readAll();
+                    QByteArray body;
+                    int status = 200;
+                    if (req.startsWith("GET /v1/models")) {
+                        body = "{\"data\":[{\"id\":\"qwen2.5-vl-local\"}]}";
+                    } else if (req.startsWith("POST /v1/chat/completions")) {
+                        ++chatCalls;
+                        if (req.contains("JSON array")) {
+                            body = "{\"choices\":[{\"message\":{\"content\":\"[\\\"Blender Intro\\\",\\\"Node Setup\\\"]\"}}]}";
+                        } else {
+                            static const char *titles[] = {
+                                "Blender Geometry Nodes",
+                                "Olympic Peninsula Sasquatch",
+                                "Artisan Sourdough Baking"
+                            };
+                            const char *t = titles[(chatCalls - 1) % 3];
+                            body = QByteArray("{\"choices\":[{\"message\":{\"content\":\"<think>thinking</think>\\n")
+                                   + t + "\"}}]}";
+                        }
+                    }
+                    QByteArray resp = "HTTP/1.1 " + QByteArray::number(status) + " OK\r\n"
+                                      "Content-Type: application/json\r\n"
+                                      "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                                      "Connection: close\r\n\r\n" + body;
+                    sock->write(resp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+
+        nebula::LlmConfig cfg;
+        cfg.enabled = true;
+        cfg.endpoint = QString("http://127.0.0.1:%1/v1").arg(port);
+        cfg.useVision = false;
+
+        // Run blocking client calls in a worker thread while Qt event loop pumps the mock QTcpServer
+        nebula::LlmTestResult testRes;
+        std::vector<nebula::ClusterLabelResult> llmRes;
+        std::vector<QString> secLabels;
+        bool secOk = false;
+        QString secErr;
+        std::atomic<bool> done{false};
+        std::atomic<bool> cancel{false};
+
+        nebula::MediaItem snakeItem = items[0];
+        nebula::VideoSection s0, s1;
+        s0.sectionIndex = 0; s0.startSec = 0; s0.endSec = 10; s0.semanticLabel = "Code";
+        s1.sectionIndex = 1; s1.startSec = 10; s1.endSec = 20; s1.semanticLabel = "3D";
+        snakeItem.sections = {s0, s1};
+
+        std::thread worker([&]() {
+            testRes = nebula::SemanticLabeler::testLlmConnection(cfg);
+            llmRes = offlineLabeler.labelClustersWithLlm(items, clusters, "combined", cfg, cancel);
+            secOk = offlineLabeler.labelVideoSectionsWithLlm(snakeItem, cfg, secLabels, secErr, cancel);
+            done.store(true);
+        });
+        while (!done.load()) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        worker.join();
+
+        QVERIFY2(testRes.ok, qPrintable(testRes.error));
+        QCOMPARE(testRes.detectedModel, QString("qwen2.5-vl-local"));
+        QCOMPARE(static_cast<int>(llmRes.size()), 3);
+        QCOMPARE(llmRes[0].label, QString("Blender Geometry Nodes"));
+        QCOMPARE(llmRes[0].source, QString("llm"));
+        QCOMPARE(llmRes[1].label, QString("Olympic Peninsula Sasquatch"));
+        QCOMPARE(llmRes[2].label, QString("Artisan Sourdough Baking"));
+        QVERIFY2(secOk, qPrintable(secErr));
+        QCOMPARE(static_cast<int>(secLabels.size()), 2);
+        QCOMPARE(secLabels[0], QString("Blender Intro"));
+        QCOMPARE(secLabels[1], QString("Node Setup"));
     }
 
 private:

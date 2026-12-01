@@ -4,6 +4,7 @@
 #include "clipstral_cuda.h"
 #include "filepicker.h"
 #include "indexer.h"
+#include "labeler.h"
 #include "media_store.h"
 #include "organizer.h"
 
@@ -71,6 +72,17 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusBanner READ statusBanner NOTIFY statusBannerChanged)
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusBannerChanged)
 
+    // 3-tier fine-grained labeling & optional local OpenAI-compatible LLM / VLM config
+    Q_PROPERTY(bool llmEnabled READ llmEnabled WRITE setLlmEnabled NOTIFY llmConfigChanged)
+    Q_PROPERTY(QString llmEndpoint READ llmEndpoint WRITE setLlmEndpoint NOTIFY llmConfigChanged)
+    Q_PROPERTY(QString llmModel READ llmModel WRITE setLlmModel NOTIFY llmConfigChanged)
+    Q_PROPERTY(QString llmApiKey READ llmApiKey WRITE setLlmApiKey NOTIFY llmConfigChanged)
+    Q_PROPERTY(bool llmUseVision READ llmUseVision WRITE setLlmUseVision NOTIFY llmConfigChanged)
+    Q_PROPERTY(QString llmStatus READ llmStatus NOTIFY llmConfigChanged)
+    Q_PROPERTY(bool llmConnected READ llmConnected NOTIFY llmConfigChanged)
+    Q_PROPERTY(QStringList llmAvailableModels READ llmAvailableModels NOTIFY llmConfigChanged)
+    Q_PROPERTY(bool relabeling READ relabeling NOTIFY relabelingChanged)
+
 public:
     explicit Backend(const QString &dbPath = {},
                      const QString &modelDir = {},
@@ -135,8 +147,23 @@ public:
     QString statusBanner() const { return m_statusBanner; }
     bool statusIsError() const { return m_statusIsError; }
 
+    bool llmEnabled() const { return m_llmConfig.enabled; }
+    QString llmEndpoint() const { return m_llmConfig.endpoint; }
+    QString llmModel() const { return m_llmConfig.model; }
+    QString llmApiKey() const { return m_llmConfig.apiKey; }
+    bool llmUseVision() const { return m_llmConfig.useVision; }
+    QString llmStatus() const { return m_llmStatus; }
+    bool llmConnected() const { return m_llmConnected; }
+    QStringList llmAvailableModels() const { return m_llmAvailableModels; }
+    bool relabeling() const { return m_relabeling; }
+
     // Setters & QML invokables
     void setFp8Enabled(bool enabled);
+    void setLlmEnabled(bool enabled);
+    void setLlmEndpoint(const QString &endpoint);
+    void setLlmModel(const QString &model);
+    void setLlmApiKey(const QString &apiKey);
+    void setLlmUseVision(bool useVision);
     void setSearchQuery(const QString &query);
     void setSearchThreshold(double threshold);
     void setEmbeddingMode(const QString &mode);
@@ -152,6 +179,10 @@ public:
     Q_INVOKABLE void cancelIndexing();
     Q_INVOKABLE void recomputeLayoutNow();
     Q_INVOKABLE void clearCache();
+    Q_INVOKABLE void testLlmConnection();
+    Q_INVOKABLE void relabelClustersAsync(bool useLlm = true);
+    Q_INVOKABLE void relabelInspectedSnakeWithLlm();
+    Q_INVOKABLE void cancelRelabeling();
     Q_INVOKABLE void clearSearch();
     Q_INVOKABLE void openMedia(int index, double startSecOverride = -1.0);
     Q_INVOKABLE void openMediaById(qint64 mediaId, double startSecOverride = -1.0);
@@ -200,6 +231,8 @@ signals:
     void planChanged();
     void historyChanged();
     void statusBannerChanged();
+    void llmConfigChanged();
+    void relabelingChanged();
 
 private:
     void reloadLibraryFromStore(bool allowAutoLayout = true);
@@ -250,8 +283,16 @@ private:
     QString m_indexStage;
     QString m_indexFile;
     std::atomic<bool> m_cancelIndex{false};
+    std::atomic<bool> m_cancelLabel{false};
     std::thread m_workerThread;
     std::thread m_loaderThread;
+    std::thread m_labelThread;
+
+    nebula::LlmConfig m_llmConfig;
+    QString m_llmStatus;
+    bool m_llmConnected = false;
+    QStringList m_llmAvailableModels;
+    bool m_relabeling = false;
 
     int m_hoveredIndex = -1;
     int m_hoveredSectionIndex = -1;

@@ -20,7 +20,7 @@ ApplicationWindow {
 
     property bool organizerMode: false
     property bool helpVisible: false
-    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus
+    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus || labelerPopover.hasTextFocus
 
     // Keyboard-first shortcuts
     Shortcut {
@@ -38,6 +38,8 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible) {
                 win.helpVisible = false
+            } else if (labelerPopover.open) {
+                labelerPopover.open = false
             } else if (backend.activeClusterId >= 0) {
                 backend.closeClusterFolder()
             } else if (backend.inspectedIndex >= 0) {
@@ -615,6 +617,45 @@ ApplicationWindow {
                     }
                 }
 
+                // AI Labels popover button (3-tier c-TF-IDF + 220 Taxonomy + Local LLM/VLM)
+                Rectangle {
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: aiLblRow.implicitWidth + 14
+                    radius: Math.min(4, theme.radius)
+                    color: (labelerPopover.open || backend.relabeling)
+                        ? Qt.alpha(theme.accent, 0.22)
+                        : (backend.llmEnabled ? Qt.rgba(0.15, 0.72, 0.50, 0.16) : Qt.rgba(1, 1, 1, 0.07))
+                    border.color: labelerPopover.open
+                        ? theme.accent
+                        : (backend.llmEnabled ? Qt.rgba(0.20, 0.83, 0.60, 0.65) : Qt.rgba(1, 1, 1, 0.12))
+                    border.width: 1
+
+                    Row {
+                        id: aiLblRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Rectangle {
+                            width: 6; height: 6; radius: 3
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: backend.relabeling ? theme.accent
+                                 : (backend.llmEnabled ? (backend.llmConnected ? "#34d399" : "#fbbf24") : "#64748b")
+                        }
+                        Text {
+                            text: backend.relabeling ? qsTr("Labeling...") : qsTr("AI Labels")
+                            color: (labelerPopover.open || backend.relabeling) ? theme.accent : "#e2e8f0"
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: labelerPopover.open = !labelerPopover.open
+                    }
+                }
+
                 ToolButton {
                     text: "?"
                     font.pixelSize: 13
@@ -622,6 +663,14 @@ ApplicationWindow {
                     onClicked: win.helpVisible = !win.helpVisible
                 }
             }
+        }
+
+        // Floating AI Labeling Settings Popover (anchored under top-right of toolbar)
+        LabelerPopover {
+            id: labelerPopover
+            anchors.top: topBar.bottom
+            anchors.right: topBar.right
+            anchors.topMargin: 8
         }
 
         // Hovered Thumbnail / 4D Snake Section Info Card

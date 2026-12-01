@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHash>
 #include <QString>
 #include <cstdint>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -127,6 +129,15 @@ public:
                                 const std::vector<float> &posX,
                                 const std::vector<float> &posY,
                                 const std::vector<float> &posZ);
+
+    // Updates semantic labels (and optional confidence scores) for video sections in one transaction.
+    bool updateSectionLabels(const std::vector<int64_t> &sectionIds,
+                             const std::vector<QString> &labels,
+                             const std::vector<float> &scores = {});
+
+    // Caches precomputed Clipstral text embeddings for the fine-grained visual taxonomy.
+    QHash<QString, std::vector<float>> loadConceptEmbeddings() const;
+    bool saveConceptEmbeddings(const std::vector<std::pair<QString, std::vector<float>>> &entries);
 
     // Saves/loads GMM+AIC cluster summary metadata.
     bool saveClusterSummary(const QString &rootDir, double aicScore, const std::vector<ClusterInfo> &clusters);
