@@ -25,13 +25,24 @@ float dotProduct(const std::vector<float> &a, const std::vector<float> &b) {
     return s;
 }
 
+QString clusterHexColor(int clusterId) {
+    static const char *palette[] = {
+        "#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa",
+        "#fb7185", "#2dd4bf", "#fb923c", "#818cf8", "#a3e635",
+    };
+    if (clusterId < 0)
+        return "#64748b";
+    return QString::fromLatin1(palette[clusterId % 10]);
+}
+
 } // namespace
 
 Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *picker, QObject *parent)
     : QObject(parent),
       m_dbPath(dbPath.isEmpty() ? defaultDbPath() : dbPath),
       m_modelDir(modelDir.isEmpty() ? defaultModelDir() : modelDir),
-      m_picker(picker) {
+      m_picker(picker),
+      m_transcribeSpeech(!nebula::MediaIndexer::findWhisperExecutable().isEmpty()) {
     if (!m_picker) {
         m_picker = new PortalFilePicker(this);
         m_ownsPicker = true;
@@ -64,6 +75,30 @@ Backend::~Backend() {
         m_loaderThread.join();
 }
 
+QImage Backend::thumbnailForMediaId(int64_t mediaId) const {
+    for (const auto &it : m_items) {
+        if (it.id == mediaId && !it.thumbnailJpg.isEmpty()) {
+            QImage img;
+            img.loadFromData(it.thumbnailJpg);
+            return img;
+        }
+    }
+    return {};
+}
+
+QImage Backend::thumbnailForSectionId(int64_t sectionId) const {
+    for (const auto &it : m_items) {
+        for (const auto &sec : it.sections) {
+            if (sec.id == sectionId && !sec.thumbnailJpg.isEmpty()) {
+                QImage img;
+                img.loadFromData(sec.thumbnailJpg);
+                return img;
+            }
+        }
+    }
+    return {};
+}
+
 QString Backend::defaultModelDir() {
     const QString env = qEnvironmentVariable("NEBULA_MODEL_DIR");
     if (!env.isEmpty())
@@ -77,7 +112,7 @@ QString Backend::defaultDbPath() {
 }
 
 QString Backend::formatDuration(double seconds) {
-    if (seconds <= 0.0)
+    if (seconds < 0.0)
         return {};
     int total = static_cast<int>(std::llround(seconds));
     int h = total / 3600;
@@ -162,8 +197,12 @@ void Backend::openDirectory(const QString &dirPath, bool startIndexIfEmpty) {
     }
     m_rootDir = QDir::cleanPath(fi.absoluteFilePath());
     m_selectedIds.clear();
+    m_inspectedIndex = -1;
+    m_activeClusterId = -1;
     m_plan = {};
     emit selectionChanged();
+    emit snakeChanged();
+    emit activeClusterChanged();
     emit planChanged();
     reloadLibraryFromStore();
     if (startIndexIfEmpty && m_items.empty())
@@ -222,10 +261,11 @@ void Backend::startIndexing(bool forceReindex) {
             emit indexingChanged();
             reloadLibraryFromStore();
             if (ok) {
-                setBanner(tr("Indexed %1 new, %2 cached (%3 total)")
+                setBanner(tr("Indexed %1 new, %2 cached (%3 total · %4 GMM clusters)")
                               .arg(finalProg.indexed)
                               .arg(finalProg.skipped)
-                              .arg(m_items.size()),
+                              .arg(m_items.size())
+                              .arg(m_clusters.size()),
                           false);
             } else if (err != "Cancelled") {
                 setBanner(tr("Indexing failed: %1").arg(err), true);
@@ -323,8 +363,6 @@ void Backend::recomputeSearchScores() {
         double bestTs = -1.0;
 
         if (hasEmbed) {
-            // Calibrate same-modality text-to-text cosine onto the cross-modal text-to-visual scale
-            // so a single intuitive cutoff works cleanly for both visual footage and spoken podcasts.
             auto calText = [](float raw) { return std::max(0.0f, (raw - 0.18f) / 0.82f); };
 
             if (!it.visualEmbed.empty())
@@ -337,7 +375,6 @@ void Backend::recomputeSearchScores() {
             float bestChunkScore = -1.0f;
             for (const auto &ch : it.chunks) {
                 float cs = calText(dotProduct(m_lastQueryEmbed, ch.embed));
-                // Precision boost when the exact search phrase appears verbatim in spoken transcript
                 if (ch.text.toLower().contains(qLower))
                     cs = std::max(cs + 0.16f, 0.48f);
                 if (cs > bestChunkScore) {
@@ -348,8 +385,21 @@ void Backend::recomputeSearchScores() {
             }
             if (bestChunkScore > bestScore)
                 bestScore = bestChunkScore;
+
+            // Also score per-section 4D snake embeddings so a brief scene inside a long video matches!
+            for (const auto &sec : it.sections) {
+                float ss = std::max(
+                    dotProduct(m_lastQueryEmbed, sec.visualEmbed),
+                    dotProduct(m_lastQueryEmbed, sec.combinedEmbed) - 0.06f);
+                if (ss > bestScore) {
+                    bestScore = ss;
+                    if (bestTs < 0.0) {
+                        bestTs = sec.startSec;
+                        bestSnippet = !sec.snippet.isEmpty() ? sec.snippet : sec.semanticLabel;
+                    }
+                }
+            }
         } else {
-            // Offline fallback when model isn't loaded yet: substring matching on filename & transcript
             if (it.filename.toLower().contains(qLower))
                 bestScore = 0.55f;
             for (const auto &ch : it.chunks) {
@@ -362,7 +412,6 @@ void Backend::recomputeSearchScores() {
             }
         }
 
-        // Exact filename match bonus
         if (it.filename.toLower().contains(qLower))
             bestScore = std::max(bestScore, float(m_searchThreshold) + 0.12f);
 
@@ -380,27 +429,71 @@ void Backend::recomputeSearchScores() {
 }
 
 void Backend::setHoveredIndex(int index) {
-    if (m_hoveredIndex == index)
+    if (m_hoveredIndex == index && m_hoveredSectionIndex < 0)
         return;
     m_hoveredIndex = index;
+    if (index >= 0)
+        m_hoveredSectionIndex = -1;
+    refreshHoveredInfo();
+}
+
+void Backend::setHoveredSectionIndex(int sectionIdx) {
+    if (m_hoveredSectionIndex == sectionIdx)
+        return;
+    m_hoveredSectionIndex = sectionIdx;
+    if (sectionIdx >= 0)
+        m_hoveredIndex = -1;
     refreshHoveredInfo();
 }
 
 void Backend::refreshHoveredInfo() {
     QVariantMap info;
+
+    // Hovering a 4D Snake frame section takes priority while blown up!
+    if (m_inspectedIndex >= 0 && m_inspectedIndex < static_cast<int>(m_items.size()) &&
+        m_hoveredSectionIndex >= 0) {
+        const auto &it = m_items[m_inspectedIndex];
+        if (m_hoveredSectionIndex < static_cast<int>(it.sections.size())) {
+            const auto &sec = it.sections[m_hoveredSectionIndex];
+            info["valid"] = true;
+            info["isSection"] = true;
+            info["sectionIndex"] = sec.sectionIndex;
+            info["filename"] = tr("Section %1 of %2 · %3")
+                .arg(sec.sectionIndex + 1)
+                .arg(it.sections.size())
+                .arg(it.filename);
+            info["folder"] = sec.semanticLabel;
+            info["duration"] = QString("%1 – %2")
+                .arg(formatDuration(sec.startSec), formatDuration(sec.endSec));
+            info["resolution"] = tr("Embedded as: %1").arg(sec.semanticLabel);
+            info["hasScore"] = true;
+            info["score"] = double(sec.labelScore);
+            info["isMatch"] = true;
+            info["selected"] = false;
+            info["snippet"] = sec.snippet;
+            info["timestamp"] = formatDuration(sec.startSec);
+            m_hoveredInfo = info;
+            emit hoveredChanged();
+            return;
+        }
+    }
+
     if (m_hoveredIndex >= 0 && m_hoveredIndex < static_cast<int>(m_items.size())) {
         const auto &it = m_items[m_hoveredIndex];
         info["valid"] = true;
+        info["isSection"] = false;
         info["index"] = m_hoveredIndex;
         info["filename"] = it.filename;
         info["path"] = it.path;
-        info["folder"] = QFileInfo(it.folder).fileName();
+        info["folder"] = !it.clusterLabel.isEmpty() ? it.clusterLabel : QFileInfo(it.folder).fileName();
         info["duration"] = formatDuration(it.durationSec);
         info["resolution"] = (it.width > 0 && it.height > 0)
             ? QString("%1×%2").arg(it.width).arg(it.height)
             : QString();
         info["mediaType"] = it.mediaType;
+        info["sectionCount"] = static_cast<int>(it.sections.size());
         info["clusterId"] = it.clusterId;
+        info["clusterProb"] = double(it.clusterProb);
         info["selected"] = m_selectedIds.contains(it.id);
 
         const bool hasQuery = !m_searchQuery.trimmed().isEmpty();
@@ -429,7 +522,7 @@ void Backend::refreshHoveredInfo() {
     emit hoveredChanged();
 }
 
-void Backend::openMedia(int index) {
+void Backend::openMedia(int index, double startSecOverride) {
     if (index < 0 || index >= static_cast<int>(m_items.size()))
         return;
     const auto &it = m_items[index];
@@ -438,24 +531,236 @@ void Backend::openMedia(int index) {
         return;
     }
 
-    // If a transcript timestamp matched and mpv is installed as default/available,
-    // allow jumping directly to the matching moment; otherwise launch system default player.
-    double ts = (index < static_cast<int>(m_matchTimestamps.size())) ? m_matchTimestamps[index] : -1.0;
-    if (ts > 3.0 && it.mediaType == "video") {
-        QProcess mimeCheck;
-        mimeCheck.start("xdg-mime", {"query", "default", "video/mp4"});
-        if (mimeCheck.waitForFinished(1500)) {
-            QString def = QString::fromUtf8(mimeCheck.readAllStandardOutput()).trimmed();
-            if (def.contains("mpv", Qt::CaseInsensitive) && !QStandardPaths::findExecutable("mpv").isEmpty()) {
-                QProcess::startDetached("mpv", {QString("--start=%1").arg(ts, 0, 'f', 1), it.path});
-                return;
-            }
+    double ts = startSecOverride >= 0.0
+        ? startSecOverride
+        : ((index < static_cast<int>(m_matchTimestamps.size())) ? m_matchTimestamps[index] : -1.0);
+
+    if (ts > 0.5 && it.mediaType == "video") {
+        if (!QStandardPaths::findExecutable("mpv").isEmpty()) {
+            QProcess::startDetached("mpv", {QString("--start=%1").arg(ts, 0, 'f', 1), it.path});
+            return;
+        }
+        if (!QStandardPaths::findExecutable("vlc").isEmpty()) {
+            QProcess::startDetached("vlc", {QString("--start-time=%1").arg(int(ts)), it.path});
+            return;
         }
     }
 
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(it.path))) {
         QProcess::startDetached("xdg-open", {it.path});
     }
+}
+
+void Backend::openMediaById(qint64 mediaId, double startSecOverride) {
+    for (int i = 0; i < static_cast<int>(m_items.size()); ++i) {
+        if (m_items[i].id == mediaId) {
+            openMedia(i, startSecOverride);
+            return;
+        }
+    }
+}
+
+void Backend::inspectVideoSnake(int index) {
+    if (index < 0 || index >= static_cast<int>(m_items.size())) {
+        closeSnakeInspection();
+        return;
+    }
+    if (m_items[index].sections.empty()) {
+        // Fallback: if this is an image or an old DB item without sections, just open it
+        openMedia(index);
+        return;
+    }
+    m_activeClusterId = -1;
+    m_inspectedIndex = index;
+    m_hoveredIndex = -1;
+    m_hoveredSectionIndex = -1;
+    emit activeClusterChanged();
+    emit snakeChanged();
+    refreshHoveredInfo();
+}
+
+void Backend::inspectVideoSnakeById(qint64 mediaId) {
+    for (int i = 0; i < static_cast<int>(m_items.size()); ++i) {
+        if (m_items[i].id == mediaId) {
+            inspectVideoSnake(i);
+            return;
+        }
+    }
+}
+
+void Backend::closeSnakeInspection() {
+    if (m_inspectedIndex < 0)
+        return;
+    m_inspectedIndex = -1;
+    m_hoveredSectionIndex = -1;
+    emit snakeChanged();
+    refreshHoveredInfo();
+}
+
+void Backend::openSnakeSection(int sectionIdx) {
+    if (m_inspectedIndex < 0 || m_inspectedIndex >= static_cast<int>(m_items.size()))
+        return;
+    const auto &secs = m_items[m_inspectedIndex].sections;
+    if (sectionIdx < 0 || sectionIdx >= static_cast<int>(secs.size()))
+        return;
+    openMedia(m_inspectedIndex, secs[sectionIdx].startSec);
+}
+
+QVariantMap Backend::inspectedVideoInfo() const {
+    QVariantMap m;
+    if (m_inspectedIndex < 0 || m_inspectedIndex >= static_cast<int>(m_items.size())) {
+        m["valid"] = false;
+        return m;
+    }
+    const auto &it = m_items[m_inspectedIndex];
+    m["valid"] = true;
+    m["index"] = m_inspectedIndex;
+    m["mediaId"] = static_cast<qint64>(it.id);
+    m["filename"] = it.filename;
+    m["duration"] = formatDuration(it.durationSec);
+    m["clusterLabel"] = it.clusterLabel;
+    m["sectionCount"] = static_cast<int>(it.sections.size());
+    return m;
+}
+
+QVariantList Backend::inspectedSections() const {
+    QVariantList list;
+    if (m_inspectedIndex < 0 || m_inspectedIndex >= static_cast<int>(m_items.size()))
+        return list;
+    const auto &secs = m_items[m_inspectedIndex].sections;
+    list.reserve(static_cast<int>(secs.size()));
+    for (const auto &s : secs) {
+        QVariantMap row;
+        row["sectionId"] = static_cast<qint64>(s.id);
+        row["sectionIndex"] = s.sectionIndex;
+        row["startSec"] = s.startSec;
+        row["endSec"] = s.endSec;
+        row["timeRange"] = QString("%1–%2").arg(formatDuration(s.startSec), formatDuration(s.endSec));
+        row["label"] = s.semanticLabel;
+        row["score"] = double(s.labelScore);
+        row["snippet"] = s.snippet;
+        list.append(row);
+    }
+    return list;
+}
+
+QVariantList Backend::gmmClusters() const {
+    QVariantList list;
+    list.reserve(static_cast<int>(m_clusters.size()));
+    for (const auto &c : m_clusters) {
+        QVariantMap row;
+        row["clusterId"] = c.clusterId;
+        row["label"] = c.label;
+        row["memberCount"] = c.memberCount;
+        row["color"] = clusterHexColor(c.clusterId);
+        row["aicScore"] = c.aicScore;
+        list.append(row);
+    }
+    return list;
+}
+
+double Backend::gmmAicScore() const {
+    return m_clusters.empty() ? 0.0 : m_clusters.front().aicScore;
+}
+
+void Backend::openClusterFolder(int clusterId) {
+    if (clusterId < 0) {
+        closeClusterFolder();
+        return;
+    }
+    m_inspectedIndex = -1;
+    m_activeClusterId = clusterId;
+    emit snakeChanged();
+    emit activeClusterChanged();
+}
+
+void Backend::closeClusterFolder() {
+    if (m_activeClusterId < 0)
+        return;
+    m_activeClusterId = -1;
+    emit activeClusterChanged();
+}
+
+QVariantMap Backend::activeClusterInfo() const {
+    QVariantMap m;
+    if (m_activeClusterId < 0) {
+        m["valid"] = false;
+        return m;
+    }
+    for (const auto &c : m_clusters) {
+        if (c.clusterId == m_activeClusterId) {
+            m["valid"] = true;
+            m["clusterId"] = c.clusterId;
+            m["label"] = c.label;
+            m["memberCount"] = c.memberCount;
+            m["color"] = clusterHexColor(c.clusterId);
+            m["aicScore"] = c.aicScore;
+            m["totalClusters"] = static_cast<int>(m_clusters.size());
+            return m;
+        }
+    }
+    m["valid"] = false;
+    return m;
+}
+
+QVariantList Backend::activeClusterMembers() const {
+    QVariantList list;
+    if (m_activeClusterId < 0)
+        return list;
+    for (int i = 0; i < static_cast<int>(m_items.size()); ++i) {
+        const auto &it = m_items[i];
+        if (it.clusterId != m_activeClusterId)
+            continue;
+        QVariantMap row;
+        row["index"] = i;
+        row["mediaId"] = static_cast<qint64>(it.id);
+        row["filename"] = it.filename;
+        row["path"] = it.path;
+        row["folder"] = QFileInfo(it.folder).fileName();
+        row["duration"] = formatDuration(it.durationSec);
+        row["resolution"] = (it.width > 0 && it.height > 0)
+            ? QString("%1×%2").arg(it.width).arg(it.height) : QString();
+        row["clusterProb"] = double(it.clusterProb);
+        row["sectionCount"] = static_cast<int>(it.sections.size());
+        row["snippet"] = it.transcriptPreview.left(140);
+        // Collect top unique section labels for quick scanning in folder view
+        QStringList tags;
+        for (const auto &sec : it.sections) {
+            if (!sec.semanticLabel.isEmpty() && !tags.contains(sec.semanticLabel))
+                tags.append(sec.semanticLabel);
+            if (tags.size() >= 3) break;
+        }
+        row["sectionTags"] = tags.join(" · ");
+        list.append(row);
+    }
+    return list;
+}
+
+void Backend::previewMoveClusterToDisk(int clusterId) {
+    QString folderName;
+    for (const auto &c : m_clusters) {
+        if (c.clusterId == clusterId) {
+            folderName = c.label;
+            break;
+        }
+    }
+    if (folderName.isEmpty())
+        folderName = QString("Cluster %1").arg(clusterId + 1);
+
+    std::vector<int64_t> memberIds;
+    for (const auto &it : m_items) {
+        if (it.clusterId == clusterId)
+            memberIds.push_back(it.id);
+    }
+    if (memberIds.empty())
+        return;
+
+    QString targetRoot = m_rootDir.isEmpty() ? QFileInfo(m_items.front().path).absolutePath() : m_rootDir;
+    nebula::Organizer org(m_store);
+    m_plan = org.planManualSelection(m_items, memberIds, targetRoot, folderName);
+    emit planChanged();
+    if (m_plan.moves.empty())
+        setBanner(tr("All videos in \"%1\" are already in that folder.").arg(folderName), false);
 }
 
 void Backend::toggleSelection(int index) {
@@ -633,13 +938,55 @@ void Backend::dismissBanner() {
     }
 }
 
+void Backend::rebuildClustersFallback() {
+    QHash<int, nebula::ClusterInfo> map;
+    for (const auto &it : m_items) {
+        if (it.clusterId < 0) continue;
+        auto &ci = map[it.clusterId];
+        ci.clusterId = it.clusterId;
+        if (ci.label.isEmpty())
+            ci.label = !it.clusterLabel.isEmpty() ? it.clusterLabel : QString("Cluster %1").arg(it.clusterId + 1);
+        ci.memberCount++;
+        ci.centerX += it.posX;
+        ci.centerY += it.posY;
+        ci.centerZ += it.posZ;
+    }
+    m_clusters.clear();
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        auto c = it.value();
+        if (c.memberCount > 0) {
+            c.centerX /= float(c.memberCount);
+            c.centerY /= float(c.memberCount);
+            c.centerZ /= float(c.memberCount);
+        }
+        for (const auto &item : m_items) {
+            if (item.clusterId == c.clusterId) {
+                float dx = item.posX - c.centerX, dy = item.posY - c.centerY, dz = item.posZ - c.centerZ;
+                c.radius = std::max(c.radius, std::sqrt(dx * dx + dy * dy + dz * dz) + 0.14f);
+            }
+        }
+        m_clusters.push_back(std::move(c));
+    }
+    std::sort(m_clusters.begin(), m_clusters.end(),
+              [](const auto &a, const auto &b) { return a.clusterId < b.clusterId; });
+}
+
 void Backend::reloadLibraryFromStore() {
     m_items = m_store.loadAll(m_rootDir);
     if (m_rootDir.isEmpty() && !m_items.empty()) {
-        // Derive common root if loading previously cached items on startup
         m_rootDir = m_items.front().folder;
     }
+    m_clusters = m_store.loadClusterSummary(m_rootDir);
+    if (m_clusters.empty() && !m_items.empty()) {
+        rebuildClustersFallback();
+    }
+    if (m_inspectedIndex >= static_cast<int>(m_items.size()))
+        m_inspectedIndex = -1;
+
     emit libraryChanged();
+    emit clustersChanged();
+    emit snakeChanged();
+    emit activeClusterChanged();
     emit historyChanged();
     recomputeSearchScores();
 }

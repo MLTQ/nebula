@@ -86,13 +86,60 @@ private slots:
             QVERIFY(std::isfinite(p[2]) && std::fabs(p[2]) <= 1.0f);
         }
 
-        auto cl = nebula::clusterEmbeddings(emb, N, D, 3);
+        auto cl = nebula::clusterEmbeddingsGmmAic(emb, N, D, 0);
         QCOMPARE(cl.numClusters, 3);
-        // Every pair inside cluster 0 should share the same cluster assignment
-        for (int i = 1; i < 6; ++i)
+        QVERIFY(!cl.aicByK.empty());
+        QVERIFY(std::isfinite(cl.bestAic));
+        QCOMPARE(int(cl.responsibilities.size()), N);
+        // Every pair inside cluster 0 should share the same cluster assignment with high posterior
+        for (int i = 1; i < 6; ++i) {
             QCOMPARE(cl.assignments[i], cl.assignments[0]);
+            QVERIFY(cl.responsibilities[i] > 0.8f);
+        }
         QVERIFY(cl.assignments[0] != cl.assignments[6]);
         QVERIFY(cl.assignments[6] != cl.assignments[12]);
+
+        // Verify 4D snake section projection returns finite bounded 3D coordinates
+        std::vector<float> secEmb(emb.begin(), emb.begin() + D);
+        auto p3 = nebula::projectIntoUmap3D(secEmb, secEmb, coords[0], emb, coords, N, D, 2, 6);
+        QVERIFY(std::isfinite(p3[0]) && std::fabs(p3[0]) <= 1.2f);
+        QVERIFY(std::isfinite(p3[1]) && std::fabs(p3[1]) <= 1.2f);
+        QVERIFY(std::isfinite(p3[2]) && std::fabs(p3[2]) <= 1.2f);
+    }
+
+    void whisperDefaultAndSectionPersistence() {
+        nebula::IndexOptions opts;
+        QVERIFY(opts.transcribeSpeech);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        nebula::MediaStore store;
+        QString err;
+        QVERIFY(store.open(dir.filePath("sec.db"), err));
+
+        nebula::MediaItem item;
+        item.path = dir.filePath("demo.mp4");
+        item.filename = "demo.mp4";
+        item.folder = dir.path();
+        item.mediaType = "video";
+        item.visualEmbed = {1.0f, 0.0f};
+        item.combinedEmbed = {1.0f, 0.0f};
+
+        nebula::VideoSection s0, s1;
+        s0.sectionIndex = 0; s0.startSec = 0.0; s0.endSec = 10.0;
+        s0.semanticLabel = "Forest & Wilderness"; s0.labelScore = 0.61f;
+        s0.snippet = "Walking through the woods"; s0.posX = 0.1f; s0.posY = 0.2f; s0.posZ = 0.3f;
+        s1.sectionIndex = 1; s1.startSec = 10.0; s1.endSec = 20.0;
+        s1.semanticLabel = "Bigfoot & Cryptids"; s1.labelScore = 0.74f;
+        s1.snippet = "Huge footprints by the creek"; s1.posX = 0.4f; s1.posY = 0.5f; s1.posZ = 0.6f;
+        item.sections = {s0, s1};
+
+        QVERIFY(store.upsertItem(item) > 0);
+        auto loaded = store.loadAll(dir.path());
+        QCOMPARE(int(loaded.size()), 1);
+        QCOMPARE(int(loaded[0].sections.size()), 2);
+        QCOMPARE(loaded[0].sections[1].semanticLabel, QString("Bigfoot & Cryptids"));
+        QVERIFY(std::fabs(loaded[0].sections[1].posY - 0.5f) < 1e-4f);
     }
 
     void organizerMovesCollisionSafelyAndUndoesAndRedoes() {

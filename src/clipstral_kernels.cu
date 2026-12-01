@@ -825,6 +825,17 @@ __global__ void quantize_bf16_to_fp8_kernel(const __nv_bfloat16 *__restrict__ in
     out[i] = __nv_fp8_e4m3(scaled);
 }
 
+__global__ void dequantize_fp8_to_bf16_kernel(const __nv_fp8_e4m3 *__restrict__ in,
+                                              __nv_bfloat16 *__restrict__ out,
+                                              const float *__restrict__ dScale,
+                                              size_t n) {
+    float scale = *dScale;
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    out[i] = __float2bfloat16(float(in[i]) * scale);
+}
+
 // ============================================================================
 // Engine Implementation
 // ============================================================================
@@ -933,8 +944,9 @@ struct ClipstralEngine::Impl {
     const __nv_bfloat16 *tempNormW = nullptr, *tempNormB = nullptr;
 
     // Reusable activation scratch buffers (zero per-call mallocs after warmup!)
-    ScratchBuffer bufA, bufB, bufQ, bufK, bufV, bufAttn, bufGate, bufUp, bufRaw, bufFp8Act, bufIds, bufOut;
+    ScratchBuffer bufA, bufB, bufQ, bufK, bufV, bufAttn, bufGate, bufUp, bufRaw, bufFp8Act, bufDequant, bufIds, bufOut;
     float *dActScale = nullptr;
+    bool fp8OnlyWeights = false;
 
     struct AlgoEntry {
         bool valid = false;
@@ -1048,6 +1060,15 @@ struct ClipstralEngine::Impl {
         }
 
         // Standard BF16 Tensor Core GEMM via cuBLASLt (FP32 accumulation)
+        const __nv_bfloat16 *wBf16 = W.bf16;
+        if (!wBf16 && W.fp8 && W.fp8Scale) {
+            size_t elems = static_cast<size_t>(N) * K;
+            bufDequant.ensure(elems * sizeof(__nv_bfloat16));
+            __nv_bfloat16 *tmpW = static_cast<__nv_bfloat16 *>(bufDequant.ptr);
+            dequantize_fp8_to_bf16_kernel<<<static_cast<int>((elems + 255) / 256), 256, 0, stream>>>(
+                W.fp8, tmpW, W.fp8Scale, elems);
+            wBf16 = tmpW;
+        }
         cublasLtMatmulDesc_t opDesc = nullptr;
         cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
         CUBLAS_CHECK(cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -1078,7 +1099,7 @@ struct ClipstralEngine::Impl {
             it = algoCache.emplace(key, entry).first;
         }
         float alpha = 1.0f, beta = 0.0f;
-        CUBLAS_CHECK(cublasLtMatmul(ltHandle, opDesc, &alpha, W.bf16, aDesc, X, bDesc,
+        CUBLAS_CHECK(cublasLtMatmul(ltHandle, opDesc, &alpha, wBf16, aDesc, X, bDesc,
                                     &beta, Y, cDesc, Y, cDesc, it->second.valid ? &it->second.algo : nullptr,
                                     ltWorkspace, kLtWorkspaceBytes, stream));
 
@@ -1257,22 +1278,38 @@ ClipstralEngine::~ClipstralEngine() = default;
 
 GpuInfo ClipstralEngine::detectBestGpu() {
     GpuInfo best;
+    size_t bestFree = 0;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
         return best;
+
+    constexpr size_t kComfortableFp8Bytes = size_t(2450) * 1024 * 1024;
+    constexpr size_t kComfortableBf16Bytes = size_t(3200) * 1024 * 1024;
 
     for (int i = 0; i < count; ++i) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, i) != cudaSuccess)
             continue;
+        size_t freeMem = 0, totalMem = prop.totalGlobalMem;
+        if (cudaSetDevice(i) == cudaSuccess)
+            cudaMemGetInfo(&freeMem, &totalMem);
+        bool fp8 = (prop.major > 8) || (prop.major == 8 && prop.minor >= 9);
+        size_t needed = fp8 ? kComfortableFp8Bytes : kComfortableBf16Bytes;
+        bool curFits = (freeMem >= needed);
+        bool bestFits = (best.deviceIndex >= 0) &&
+                        (bestFree >= (best.supportsFp8 ? kComfortableFp8Bytes : kComfortableBf16Bytes));
+
         bool better = false;
         if (best.deviceIndex < 0) {
             better = true;
-        } else if (prop.major > best.smMajor ||
-                   (prop.major == best.smMajor && prop.minor > best.smMinor)) {
-            better = true;
-        } else if (prop.major == best.smMajor && prop.minor == best.smMinor &&
-                   prop.totalGlobalMem > best.totalMemoryBytes) {
+        } else if (curFits != bestFits) {
+            better = curFits;
+        } else if (curFits) {
+            if (prop.major > best.smMajor ||
+                (prop.major == best.smMajor && prop.minor > best.smMinor) ||
+                (prop.major == best.smMajor && prop.minor == best.smMinor && freeMem > bestFree))
+                better = true;
+        } else if (freeMem > bestFree) {
             better = true;
         }
         if (better) {
@@ -1280,8 +1317,9 @@ GpuInfo ClipstralEngine::detectBestGpu() {
             best.name = prop.name;
             best.smMajor = prop.major;
             best.smMinor = prop.minor;
-            best.totalMemoryBytes = prop.totalGlobalMem;
-            best.supportsFp8 = (prop.major > 8) || (prop.major == 8 && prop.minor >= 9);
+            best.totalMemoryBytes = totalMem;
+            best.supportsFp8 = fp8;
+            bestFree = freeMem;
         }
     }
     return best;
@@ -1347,37 +1385,108 @@ bool ClipstralEngine::load(const std::string &modelDir, Precision precision, std
             std::memcpy(&m_impl->logitScale, bytes + payloadOffset + it->second.offsetStart, sizeof(float));
         }
 
-        // Assign every tensor a 256-byte aligned offset in a single contiguous GPU pool
-        // (safetensors starts logit_scale at offset 0 (4 bytes), shifting subsequent BF16 tensors off 16B alignment).
-        std::unordered_map<std::string, size_t> alignedOffsets;
-        alignedOffsets.reserve(entries.size());
-        size_t totalAlignedBytes = 0;
-        for (const auto &kv : entries) {
-            totalAlignedBytes = (totalAlignedBytes + 255) & ~size_t(255);
-            alignedOffsets[kv.first] = totalAlignedBytes;
-            totalAlignedBytes += (kv.second.offsetEnd - kv.second.offsetStart);
-        }
+        // Check free VRAM: if loading FP8 on a GPU with < 4.5 GB free, stream linear
+        // weights straight into compact FP8 (~1.48 GB total VRAM instead of 3.6 GB!).
+        size_t freeVram = 0, totalVram = 0;
+        cudaMemGetInfo(&freeVram, &totalVram);
+        bool compactFp8 = (precision == Precision::FP8 && m_impl->gpu.supportsFp8 &&
+                           freeVram < size_t(4500) * 1024 * 1024);
+        m_impl->fp8OnlyWeights = compactFp8;
 
-        CUDA_CHECK(cudaMalloc(&m_impl->dWeightsBase, totalAlignedBytes));
+        auto isFp8QuantizableLinear = [](const std::string &name) -> bool {
+            if (name.size() < 7 || name.substr(name.size() - 7) != ".weight")
+                return false;
+            return name.find(".self_attn.") != std::string::npos ||
+                   name.find(".mlp.") != std::string::npos ||
+                   name.find("patch_merger.merging_layer") != std::string::npos ||
+                   (name.find("temporal_encoder.blocks.") != std::string::npos &&
+                    (name.find("q_proj") != std::string::npos ||
+                     name.find("k_proj") != std::string::npos ||
+                     name.find("v_proj") != std::string::npos ||
+                     name.find("out_proj") != std::string::npos));
+        };
+
+        std::unordered_map<std::string, size_t> bf16Offsets;
+        std::unordered_map<std::string, std::pair<size_t, size_t>> fp8Slots; // name -> (byteOff, scaleIdx)
+        size_t totalBf16Bytes = 0;
+        size_t totalFp8Bytes = 0;
+        size_t fp8Count = 0;
+
         for (const auto &kv : entries) {
             size_t len = kv.second.offsetEnd - kv.second.offsetStart;
-            size_t dstOff = alignedOffsets[kv.first];
-            CUDA_CHECK(cudaMemcpyAsync(m_impl->dWeightsBase + dstOff,
-                                       bytes + payloadOffset + kv.second.offsetStart,
+            if (compactFp8 && isFp8QuantizableLinear(kv.first)) {
+                totalFp8Bytes = (totalFp8Bytes + 255) & ~size_t(255);
+                fp8Slots[kv.first] = {totalFp8Bytes, fp8Count++};
+                totalFp8Bytes += len / 2; // BF16 (2B) -> FP8 (1B)
+            } else {
+                totalBf16Bytes = (totalBf16Bytes + 255) & ~size_t(255);
+                bf16Offsets[kv.first] = totalBf16Bytes;
+                totalBf16Bytes += len;
+            }
+        }
+
+        CUDA_CHECK(cudaMalloc(&m_impl->dWeightsBase, std::max<size_t>(totalBf16Bytes, 256)));
+        for (const auto &kv : bf16Offsets) {
+            const auto &e = entries.at(kv.first);
+            size_t len = e.offsetEnd - e.offsetStart;
+            CUDA_CHECK(cudaMemcpyAsync(m_impl->dWeightsBase + kv.second,
+                                       bytes + payloadOffset + e.offsetStart,
                                        len, cudaMemcpyHostToDevice, m_impl->stream));
         }
-        CUDA_CHECK(cudaStreamSynchronize(m_impl->stream));
-        m_impl->weightsBytes = totalAlignedBytes;
+
+        if (compactFp8 && fp8Count > 0) {
+            CUDA_CHECK(cudaMalloc(&m_impl->dFp8Base, totalFp8Bytes));
+            CUDA_CHECK(cudaMalloc(&m_impl->dFp8Scales, fp8Count * sizeof(float)));
+            CUDA_CHECK(cudaMemsetAsync(m_impl->dFp8Scales, 0, fp8Count * sizeof(float), m_impl->stream));
+
+            size_t maxTensorBytes = 0;
+            for (const auto &kv : fp8Slots) {
+                const auto &e = entries.at(kv.first);
+                maxTensorBytes = std::max<size_t>(maxTensorBytes, e.offsetEnd - e.offsetStart);
+            }
+            __nv_bfloat16 *dStage = nullptr;
+            CUDA_CHECK(cudaMalloc(&dStage, maxTensorBytes));
+
+            for (const auto &kv : fp8Slots) {
+                const auto &e = entries.at(kv.first);
+                size_t len = e.offsetEnd - e.offsetStart;
+                size_t elems = len / sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMemcpyAsync(dStage, bytes + payloadOffset + e.offsetStart,
+                                           len, cudaMemcpyHostToDevice, m_impl->stream));
+                float *dScale = m_impl->dFp8Scales + kv.second.second;
+                __nv_fp8_e4m3 *dDst = reinterpret_cast<__nv_fp8_e4m3 *>(m_impl->dFp8Base + kv.second.first);
+                int blocks = static_cast<int>(std::min<size_t>((elems + 255) / 256, 512));
+                compute_absmax_bf16_kernel<<<blocks, 256, 0, m_impl->stream>>>(dStage, dScale, elems);
+                finalize_fp8_scale_kernel<<<1, 1, 0, m_impl->stream>>>(dScale);
+                quantize_bf16_to_fp8_kernel<<<static_cast<int>((elems + 255) / 256), 256, 0, m_impl->stream>>>(
+                    dStage, dDst, dScale, elems);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(m_impl->stream));
+            cudaFree(dStage);
+            m_impl->fp8Ready = true;
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(m_impl->stream));
+        }
+        m_impl->weightsBytes = totalBf16Bytes + totalFp8Bytes;
         munmap(mapped, fileSize);
 
         auto getBf16 = [&](const std::string &name) -> const __nv_bfloat16 * {
-            auto it = alignedOffsets.find(name);
-            if (it == alignedOffsets.end())
+            auto it = bf16Offsets.find(name);
+            if (it == bf16Offsets.end())
                 throw std::runtime_error("Missing tensor in safetensors: " + name);
             return reinterpret_cast<const __nv_bfloat16 *>(m_impl->dWeightsBase + it->second);
         };
         auto bindLinear = [&](LinearWeight &lw, const std::string &prefix, int outF, int inF, bool withBias = false) {
-            lw.bf16 = getBf16(prefix + ".weight");
+            const std::string wName = prefix + ".weight";
+            if (auto it = bf16Offsets.find(wName); it != bf16Offsets.end()) {
+                lw.bf16 = reinterpret_cast<const __nv_bfloat16 *>(m_impl->dWeightsBase + it->second);
+            } else if (auto fit = fp8Slots.find(wName); fit != fp8Slots.end()) {
+                lw.bf16 = nullptr;
+                lw.fp8 = reinterpret_cast<__nv_fp8_e4m3 *>(m_impl->dFp8Base + fit->second.first);
+                lw.fp8Scale = m_impl->dFp8Scales + fit->second.second;
+            } else {
+                throw std::runtime_error("Missing linear weight: " + wName);
+            }
             lw.bias = withBias ? getBf16(prefix + ".bias") : nullptr;
             lw.outFeatures = outF;
             lw.inFeatures = inF;
@@ -1441,7 +1550,7 @@ bool ClipstralEngine::load(const std::string &modelDir, Precision precision, std
         m_impl->tempNormB = getBf16("temporal_encoder.norm.bias");
 
         m_impl->precision = (precision == Precision::FP8 && m_impl->gpu.supportsFp8) ? Precision::FP8 : Precision::BF16;
-        if (m_impl->gpu.supportsFp8 && precision == Precision::FP8) {
+        if (m_impl->gpu.supportsFp8 && precision == Precision::FP8 && !m_impl->fp8Ready) {
             m_impl->buildFp8Weights();
         }
         m_impl->loaded = true;

@@ -11,6 +11,14 @@
   "Combined": "Kombineret",
   "Visual": "Visuel",
   "Spoken": "Tale",
+  "4D Snakes": "4D-slanger",
+  "GMM Folders:": "GMM-mapper:",
+  "Grid": "Gitter",
+  "List": "Liste",
+  "Play": "Afspil",
+  "Play Video": "Afspil video",
+  "Back to Nebula (Esc)": "Tilbage til Nebula (Esc)",
+  "Organize Folder on Disk": "Organiser mappe på disk",
   "Disk Organizer": "Diskorganisator",
   "Undo": "Fortryd",
   "Redo": "Gentag",
@@ -28,6 +36,7 @@
   "Clear": "Ryd",
   "Keyboard Shortcuts": "Tastaturgenveje",
   "%n items": { "one": "%n element", "other": "%n elementer" },
+  "%n videos": { "one": "%n video", "other": "%n videoer" },
   "%n selected": { "one": "%n valgt", "other": "%n valgte" },
   "%1 — %n files to move": { "one": "%1 — %n fil at flytte", "other": "%1 — %n filer at flytte" }
 }

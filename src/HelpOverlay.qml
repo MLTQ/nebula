@@ -17,7 +17,7 @@ Rectangle {
 
     Rectangle {
         anchors.centerIn: parent
-        width: Math.min(440, parent.width - 48)
+        width: Math.min(460, parent.width - 48)
         implicitHeight: col.implicitHeight + 40
         radius: theme.radius
         color: "#14161d"
@@ -30,7 +30,7 @@ Rectangle {
             id: col
             anchors.fill: parent
             anchors.margins: 20
-            spacing: 10
+            spacing: 9
 
             RowLayout {
                 Layout.fillWidth: true
@@ -50,8 +50,12 @@ Rectangle {
             Repeater {
                 model: [
                     { key: "/", desc: qsTr("Focus semantic search bar") },
-                    { key: "Esc", desc: qsTr("Clear search / selection / overlay") },
+                    { key: "Esc", desc: qsTr("Close folder / collapse 4D snake / clear search") },
                     { key: "Tab", desc: qsTr("Switch Explorer and Organizer modes") },
+                    { key: "Click", desc: qsTr("Blow up video into 4D snake (or open cluster pill)") },
+                    { key: "Double-click", desc: qsTr("Open video directly in default video player") },
+                    { key: "S", desc: qsTr("Toggle all 4D video snake trails") },
+                    { key: "C", desc: qsTr("Toggle GMM+AIC cluster envelopes & folder pills") },
                     { key: "O", desc: qsTr("Open and index a media folder") },
                     { key: "Space", desc: qsTr("Play hovered video or focus matches") },
                     { key: "F", desc: qsTr("Fly 3D camera to matching videos") },
@@ -66,8 +70,8 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: 12
                     Rectangle {
-                        Layout.preferredWidth: 102
-                        height: 24
+                        Layout.preferredWidth: 108
+                        height: 23
                         radius: Math.min(4, theme.radius)
                         color: Qt.rgba(1, 1, 1, 0.08)
                         Text {

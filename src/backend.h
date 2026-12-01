@@ -7,6 +7,7 @@
 #include "media_store.h"
 #include "organizer.h"
 
+#include <QImage>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -17,8 +18,9 @@
 #include <vector>
 
 // Main C++ controller exposed to QML as "backend".
-// Owns the CUDA Clipstral engine, SQLite media library, async indexer thread,
-// live semantic search scoring, hovered snippet state, and Organizer move plans.
+// Owns the CUDA Clipstral engine, SQLite media library, async indexer thread
+// (with Whisper on by default), live semantic search, 4D Snake video blow-up,
+// GMM+AIC cluster folder browsing, and atomic Disk Organizer move plans.
 class Backend : public QObject {
     Q_OBJECT
 
@@ -47,6 +49,19 @@ class Backend : public QObject {
     Q_PROPERTY(QString indexFile READ indexFile NOTIFY indexingChanged)
 
     Q_PROPERTY(QVariantMap hoveredInfo READ hoveredInfo NOTIFY hoveredChanged)
+
+    // 4D Snake inspection state (blow up a video into its embedded frame sections)
+    Q_PROPERTY(int inspectedIndex READ inspectedIndex NOTIFY snakeChanged)
+    Q_PROPERTY(QVariantMap inspectedVideoInfo READ inspectedVideoInfo NOTIFY snakeChanged)
+    Q_PROPERTY(QVariantList inspectedSections READ inspectedSections NOTIFY snakeChanged)
+
+    // GMM + AIC clusters & clickable folder view state
+    Q_PROPERTY(QVariantList gmmClusters READ gmmClusters NOTIFY clustersChanged)
+    Q_PROPERTY(double gmmAicScore READ gmmAicScore NOTIFY clustersChanged)
+    Q_PROPERTY(int activeClusterId READ activeClusterId NOTIFY activeClusterChanged)
+    Q_PROPERTY(QVariantMap activeClusterInfo READ activeClusterInfo NOTIFY activeClusterChanged)
+    Q_PROPERTY(QVariantList activeClusterMembers READ activeClusterMembers NOTIFY activeClusterChanged)
+
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(QVariantList plannedMoves READ plannedMoves NOTIFY planChanged)
     Q_PROPERTY(QString planSummary READ planSummary NOTIFY planChanged)
@@ -63,14 +78,17 @@ public:
                      QObject *parent = nullptr);
     ~Backend() override;
 
-    // Accessors for NebulaViewport & tests
+    // Accessors for NebulaViewport, ImageProvider, & tests
     const std::vector<nebula::MediaItem> &items() const { return m_items; }
+    const std::vector<nebula::ClusterInfo> &clusters() const { return m_clusters; }
     const std::vector<float> &matchScores() const { return m_matchScores; }
     const std::vector<bool> &matchFlags() const { return m_matchFlags; }
     const QSet<int64_t> &selectedIds() const { return m_selectedIds; }
     nebula::ClipstralEngine &engine() { return m_engine; }
     nebula::BpeTokenizer &tokenizer() { return m_tokenizer; }
     nebula::MediaStore &store() { return m_store; }
+    QImage thumbnailForMediaId(int64_t mediaId) const;
+    QImage thumbnailForSectionId(int64_t sectionId) const;
 
     bool modelReady() const { return m_modelReady; }
     bool modelLoading() const { return m_modelLoading; }
@@ -97,6 +115,17 @@ public:
     QString indexFile() const { return m_indexFile; }
 
     QVariantMap hoveredInfo() const { return m_hoveredInfo; }
+
+    int inspectedIndex() const { return m_inspectedIndex; }
+    QVariantMap inspectedVideoInfo() const;
+    QVariantList inspectedSections() const;
+
+    QVariantList gmmClusters() const;
+    double gmmAicScore() const;
+    int activeClusterId() const { return m_activeClusterId; }
+    QVariantMap activeClusterInfo() const;
+    QVariantList activeClusterMembers() const;
+
     int selectedCount() const { return m_selectedIds.size(); }
     QVariantList plannedMoves() const;
     QString planSummary() const;
@@ -113,6 +142,7 @@ public:
     void setEmbeddingMode(const QString &mode);
     void setTranscribeSpeech(bool enabled);
     void setHoveredIndex(int index);
+    void setHoveredSectionIndex(int sectionIdx);
     void setSelectedIds(const QList<int64_t> &ids);
 
     Q_INVOKABLE void loadModelAsync();
@@ -121,14 +151,27 @@ public:
     Q_INVOKABLE void startIndexing(bool forceReindex = false);
     Q_INVOKABLE void cancelIndexing();
     Q_INVOKABLE void clearSearch();
-    Q_INVOKABLE void openMedia(int index);
+    Q_INVOKABLE void openMedia(int index, double startSecOverride = -1.0);
+    Q_INVOKABLE void openMediaById(qint64 mediaId, double startSecOverride = -1.0);
+
+    // 4D Snake blow-up actions
+    Q_INVOKABLE void inspectVideoSnake(int index);
+    Q_INVOKABLE void inspectVideoSnakeById(qint64 mediaId);
+    Q_INVOKABLE void closeSnakeInspection();
+    Q_INVOKABLE void openSnakeSection(int sectionIdx);
+
+    // GMM + AIC cluster folder UI actions
+    Q_INVOKABLE void openClusterFolder(int clusterId);
+    Q_INVOKABLE void closeClusterFolder();
+    Q_INVOKABLE void previewMoveClusterToDisk(int clusterId);
+
     Q_INVOKABLE void toggleSelection(int index);
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void selectMatching();
 
     // Organizer mode actions
     Q_INVOKABLE void previewAutoClusters(int k = 0);
-    Q_INVOKABLE void previewPromptBuckets(const QString &commaOrLineSeparatedPrompts, double minScore = 0.20);
+    Q_INVOKABLE void previewPromptBuckets(const QString &commaOrLineSeparatedPrompts, double minScore = 0.28);
     Q_INVOKABLE void previewMoveSelection(const QString &folderName);
     Q_INVOKABLE void clearPlan();
     Q_INVOKABLE void applyPlan();
@@ -148,6 +191,9 @@ signals:
     void transcribeSpeechChanged();
     void indexingChanged();
     void hoveredChanged();
+    void snakeChanged();
+    void clustersChanged();
+    void activeClusterChanged();
     void selectionChanged();
     void planChanged();
     void historyChanged();
@@ -155,6 +201,7 @@ signals:
 
 private:
     void reloadLibraryFromStore();
+    void rebuildClustersFallback();
     void recomputeSearchScores();
     void refreshHoveredInfo();
     void setBanner(const QString &text, bool isError = false);
@@ -177,6 +224,7 @@ private:
 
     QString m_rootDir;
     std::vector<nebula::MediaItem> m_items;
+    std::vector<nebula::ClusterInfo> m_clusters;
     std::vector<float> m_matchScores;
     std::vector<bool> m_matchFlags;
     std::vector<QString> m_matchSnippets;
@@ -189,7 +237,7 @@ private:
     double m_lastQueryMs = 0.0;
 
     QString m_embeddingMode = "combined";
-    bool m_transcribeSpeech = false;
+    bool m_transcribeSpeech = true; // Whisper on by default
 
     bool m_indexing = false;
     int m_indexCurrent = 0;
@@ -201,7 +249,12 @@ private:
     std::thread m_loaderThread;
 
     int m_hoveredIndex = -1;
+    int m_hoveredSectionIndex = -1;
     QVariantMap m_hoveredInfo;
+
+    int m_inspectedIndex = -1;
+    int m_activeClusterId = -1;
+
     QSet<int64_t> m_selectedIds;
     nebula::MovePlan m_plan;
 

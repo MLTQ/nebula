@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickImageProvider>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSurfaceFormat>
@@ -32,11 +33,40 @@
 
 namespace {
 
+// Serves cached SQLite thumbnails for media items and 4D snake video sections directly to QML.
+class NebulaImageProvider : public QQuickImageProvider {
+public:
+    explicit NebulaImageProvider(Backend *backend)
+        : QQuickImageProvider(QQuickImageProvider::Image), m_backend(backend) {}
+
+    QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
+        QImage img;
+        if (m_backend) {
+            if (id.startsWith("media/"))
+                img = m_backend->thumbnailForMediaId(id.mid(6).toLongLong());
+            else if (id.startsWith("section/"))
+                img = m_backend->thumbnailForSectionId(id.mid(8).toLongLong());
+        }
+        if (img.isNull()) {
+            img = QImage(256, 144, QImage::Format_RGB888);
+            img.fill(QColor(26, 30, 40));
+        }
+        if (size)
+            *size = img.size();
+        if (requestedSize.width() > 0 && requestedSize.height() > 0)
+            return img.scaled(requestedSize, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        return img;
+    }
+
+private:
+    Backend *m_backend = nullptr;
+};
+
 int runCli(int argc, char *argv[]) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QCoreApplication app(argc, argv);
     app.setApplicationName("nebula");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     QStringList args = app.arguments();
     if (args.size() < 2)
@@ -95,7 +125,7 @@ int runCli(int argc, char *argv[]) {
 
     if (cmd == "index") {
         if (args.size() < 3 || args[2].startsWith('-'))
-            return emitError("Usage: nebula index <directory> [--transcribe] [--force] [--precision bf16|fp8] [--json]");
+            return emitError("Usage: nebula index <directory> [--no-transcribe] [--force] [--precision bf16|fp8] [--json]");
         const QString dir = QFileInfo(args[2]).absoluteFilePath();
 
         nebula::ClipstralEngine eng;
@@ -111,7 +141,8 @@ int runCli(int argc, char *argv[]) {
             return emitError(err);
 
         nebula::IndexOptions opts;
-        opts.transcribeSpeech = args.contains("--transcribe");
+        // Whisper speech transcription is enabled by default; pass --no-transcribe to skip.
+        opts.transcribeSpeech = !args.contains("--no-transcribe");
         opts.forceReindex = args.contains("--force");
 
         nebula::MediaIndexer indexer(eng, tok, store);
@@ -129,7 +160,17 @@ int runCli(int argc, char *argv[]) {
             return emitError(err);
 
         auto items = store.loadAll(dir);
+        auto clusters = store.loadClusterSummary(dir);
         if (jsonOut) {
+            QJsonArray clArr;
+            for (const auto &c : clusters) {
+                clArr.append(QJsonObject{
+                    {"cluster_id", c.clusterId},
+                    {"label", c.label},
+                    {"members", c.memberCount},
+                    {"aic", c.aicScore},
+                });
+            }
             QJsonObject o{
                 {"ok", true},
                 {"directory", dir},
@@ -137,21 +178,22 @@ int runCli(int argc, char *argv[]) {
                 {"skipped", last.skipped},
                 {"failed", last.failed},
                 {"total", static_cast<int>(items.size())},
+                {"gmm_clusters", clArr},
             };
             std::cout << QJsonDocument(o).toJson(QJsonDocument::Compact).toStdString() << "\n";
         } else {
-            std::printf("Indexed %d new, %d cached, %d failed (%zu total in %s)\n",
-                        last.indexed, last.skipped, last.failed, items.size(), qPrintable(dir));
+            std::printf("Indexed %d new, %d cached, %d failed (%zu total · %zu GMM+AIC clusters in %s)\n",
+                        last.indexed, last.skipped, last.failed, items.size(), clusters.size(), qPrintable(dir));
         }
         return 0;
     }
 
     if (cmd == "search") {
         if (args.size() < 3 || args[2].startsWith('-'))
-            return emitError("Usage: nebula search <query> [--dir <directory>] [--threshold 0.22] [--json]");
+            return emitError("Usage: nebula search <query> [--dir <directory>] [--threshold 0.28] [--json]");
         const QString query = args[2];
         const QString dir = getFlag("--dir");
-        const double threshold = getFlag("--threshold", "0.22").toDouble();
+        const double threshold = getFlag("--threshold", "0.28").toDouble();
 
         nebula::ClipstralEngine eng;
         nebula::BpeTokenizer tok;
@@ -292,7 +334,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Ensure OpenGL 3.3+ backend for QQuickFramebufferObject 3D rendering on Wayland & offscreen.
     QSurfaceFormat glFmt;
     glFmt.setRenderableType(QSurfaceFormat::OpenGL);
     glFmt.setVersion(3, 3);
@@ -304,12 +345,11 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("nebula");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
     app.setDesktopFileName("nebula");
     app.setWindowIcon(QIcon::fromTheme("nebula"));
 
     QQuickStyle::setStyle("Material");
-
     qmlRegisterType<NebulaViewport>("Nebula", 1, 0, "NebulaViewport");
 
     Translator translator;
@@ -318,7 +358,6 @@ int main(int argc, char *argv[]) {
     Theme theme;
     Backend backend;
 
-    // Optional initial directory argument: `nebula [open] /path/to/videos`
     QString initialDir;
     const QStringList args = app.arguments();
     if (args.size() >= 3 && args[1] == "open") {
@@ -329,10 +368,10 @@ int main(int argc, char *argv[]) {
     if (!initialDir.isEmpty())
         backend.openDirectory(initialDir, false);
 
-    // Load Clipstral weights onto the RTX 4090 asynchronously right at startup!
     backend.loadModelAsync();
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider("nebula", new NebulaImageProvider(&backend));
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);

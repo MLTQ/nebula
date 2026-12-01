@@ -37,8 +37,7 @@ __global__ void cosine_dist_matrix_kernel(const float *__restrict__ E,
     D[static_cast<size_t>(i) * n + j] = dist;
 }
 
-// One GPU thread per edge applies attractive force + negative-sampled repulsive forces
-// in 3D using atomicAdd (standard parallel Hogwild UMAP SGD).
+// One GPU thread per edge applies attractive force + negative-sampled repulsive forces in 3D.
 __global__ void umap_sgd_epoch_kernel(float *__restrict__ coords,
                                       const int *__restrict__ head,
                                       const int *__restrict__ tail,
@@ -50,7 +49,6 @@ __global__ void umap_sgd_epoch_kernel(float *__restrict__ coords,
     if (e >= nEdges)
         return;
 
-    // Fast stateless PRNG (PCG-style hash)
     uint32_t state = epochSeed ^ (static_cast<uint32_t>(e) * 747796405u + 2891336453u);
     auto nextFloat = [&]() -> float {
         state = state * 747796405u + 2891336453u;
@@ -65,7 +63,6 @@ __global__ void umap_sgd_epoch_kernel(float *__restrict__ coords,
         return static_cast<int>(word % static_cast<uint32_t>(bound));
     };
 
-    // Sample edge probabilistically by its fuzzy membership weight
     if (nextFloat() > weights[e])
         return;
 
@@ -91,7 +88,6 @@ __global__ void umap_sgd_epoch_kernel(float *__restrict__ coords,
     atomicAdd(&coords[j * 3 + 1], -gy);
     atomicAdd(&coords[j * 3 + 2], -gz);
 
-    // Negative sampling repulsion
     for (int s = 0; s < negRate; ++s) {
         int k = nextInt(nItems);
         if (k == i)
@@ -109,10 +105,11 @@ __global__ void umap_sgd_epoch_kernel(float *__restrict__ coords,
     }
 }
 
-// Deterministic 3D PCA initialization via power iteration on centered data.
-void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float> &coordsOut) {
-    coordsOut.assign(static_cast<size_t>(n) * 3, 0.0f);
-    if (n <= 1)
+// Deterministic PCA projection into top `nComp` components via power iteration.
+void computePcaSubspace(const std::vector<float> &emb, int n, int dim, int nComp,
+                        std::vector<float> &projOut) {
+    projOut.assign(static_cast<size_t>(n) * nComp, 0.0f);
+    if (n <= 1 || nComp <= 0)
         return;
 
     std::vector<float> mean(dim, 0.0f);
@@ -131,7 +128,7 @@ void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float>
     std::mt19937 rng(1337);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    for (int comp = 0; comp < 3; ++comp) {
+    for (int comp = 0; comp < nComp; ++comp) {
         std::vector<float> v(dim);
         for (int d = 0; d < dim; ++d)
             v[d] = nd(rng);
@@ -154,7 +151,7 @@ void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float>
 
         orthogonalize(v);
         std::vector<float> proj(n), nextV(dim);
-        for (int it = 0; it < 20; ++it) {
+        for (int it = 0; it < 22; ++it) {
             for (int i = 0; i < n; ++i) {
                 double s = 0.0;
                 const float *row = &centered[static_cast<size_t>(i) * dim];
@@ -179,11 +176,13 @@ void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float>
             const float *row = &centered[static_cast<size_t>(i) * dim];
             for (int d = 0; d < dim; ++d)
                 s += double(row[d]) * double(v[d]);
-            coordsOut[static_cast<size_t>(i) * 3 + comp] = float(s);
+            projOut[static_cast<size_t>(i) * nComp + comp] = float(s);
         }
     }
+}
 
-    // Scale initial coordinates to std ~ 1.5 for stable UMAP SGD convergence
+void initPca3D(const std::vector<float> &emb, int n, int dim, std::vector<float> &coordsOut) {
+    computePcaSubspace(emb, n, dim, 3, coordsOut);
     double sumSq = 0.0;
     for (float c : coordsOut)
         sumSq += double(c) * double(c);
@@ -200,7 +199,6 @@ void computePairwiseCosineDist(const std::vector<float> &emb, int n, int dim, st
 
     int devCount = 0;
     if (n >= 16 && cudaGetDeviceCount(&devCount) == cudaSuccess && devCount > 0) {
-        // Use GPU when available
         float *dE = nullptr, *dD = nullptr;
         size_t eBytes = static_cast<size_t>(n) * dim * sizeof(float);
         size_t dBytes = static_cast<size_t>(n) * n * sizeof(float);
@@ -218,7 +216,6 @@ void computePairwiseCosineDist(const std::vector<float> &emb, int n, int dim, st
         if (dD) cudaFree(dD);
     }
 
-    // CPU fallback for tiny libraries or headless tests without GPU
     for (int i = 0; i < n; ++i) {
         distOut[static_cast<size_t>(i) * n + i] = 0.0f;
         const float *ei = &emb[static_cast<size_t>(i) * dim];
@@ -254,7 +251,6 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
     initPca3D(embeddingsFlat, nItems, dim, coords);
 
     if (nItems <= 4) {
-        // PCA alone is already exact for <= 4 points
         float maxAbs = 1e-6f;
         for (float v : coords)
             maxAbs = std::max(maxAbs, std::fabs(v));
@@ -265,11 +261,9 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
         return result;
     }
 
-    // 1. Pairwise cosine distance matrix (GPU accelerated)
     std::vector<float> distMat;
     computePairwiseCosineDist(embeddingsFlat, nItems, dim, distMat);
 
-    // 2. Smooth k-NN fuzzy simplicial set graph
     const int k = std::clamp(params.nNeighbors, 2, nItems - 1);
     const float targetLogK = std::log2(float(k));
 
@@ -283,15 +277,13 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
     for (int i = 0; i < nItems; ++i) {
         int idx = 0;
         for (int j = 0; j < nItems; ++j) {
-            if (j == i)
-                continue;
+            if (j == i) continue;
             neighbors[idx++] = {distMat[static_cast<size_t>(i) * nItems + j], j};
         }
         std::nth_element(neighbors.begin(), neighbors.begin() + k, neighbors.end());
         std::sort(neighbors.begin(), neighbors.begin() + k);
 
         float rho = neighbors[0].first;
-        // Binary search for sigma such that sum exp(-(d - rho)/sigma) == log2(k)
         float lo = 1e-5f, hi = 100.0f, sigma = 1.0f;
         for (int iter = 0; iter < 32; ++iter) {
             sigma = 0.5f * (lo + hi);
@@ -300,10 +292,8 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
                 float d = neighbors[r].first - rho;
                 sum += (d <= 0.0f) ? 1.0f : std::exp(-d / sigma);
             }
-            if (sum > targetLogK)
-                hi = sigma;
-            else
-                lo = sigma;
+            if (sum > targetLogK) hi = sigma;
+            else lo = sigma;
         }
         for (int r = 0; r < k; ++r) {
             float d = neighbors[r].first - rho;
@@ -312,7 +302,6 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
         }
     }
 
-    // Symmetrize: w_ij = p_ij + p_ji - p_ij * p_ji
     std::vector<int> head, tail;
     std::vector<float> weights;
     head.reserve(directedP.size());
@@ -332,25 +321,20 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
                 tail.push_back(j);
                 weights.push_back(w);
             }
-        } else {
-            // Only add if (j, i) wasn't present
-            if (directedP.find(edgeKey(j, i)) == directedP.end()) {
-                float w = kv.second;
-                if (w > 1e-4f) {
-                    head.push_back(j);
-                    tail.push_back(i);
-                    weights.push_back(w);
-                }
+        } else if (directedP.find(edgeKey(j, i)) == directedP.end()) {
+            float w = kv.second;
+            if (w > 1e-4f) {
+                head.push_back(j);
+                tail.push_back(i);
+                weights.push_back(w);
             }
         }
     }
 
-    // Standard UMAP curve parameters for min_dist ~ 0.15-0.25, spread = 1.0
     const float a = 1.57694346f;
     const float b = 0.89506088f;
     const int nEdges = static_cast<int>(head.size());
 
-    // 3. GPU-parallel SGD optimization (with automatic CPU fallback)
     bool ranOnGpu = false;
     int devCount = 0;
     if (nEdges > 0 && cudaGetDeviceCount(&devCount) == cudaSuccess && devCount > 0) {
@@ -391,8 +375,7 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
         for (int epoch = 0; epoch < params.epochs; ++epoch) {
             float alpha = 1.0f * (1.0f - float(epoch) / float(params.epochs));
             for (int e = 0; e < nEdges; ++e) {
-                if (uf(rng) > weights[e])
-                    continue;
+                if (uf(rng) > weights[e]) continue;
                 int i = head[e], j = tail[e];
                 float dx = coords[i * 3 + 0] - coords[j * 3 + 0];
                 float dy = coords[i * 3 + 1] - coords[j * 3 + 1];
@@ -421,7 +404,6 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
         }
     }
 
-    // Center & normalize into [-0.92, 0.92]^3 for crisp 3D viewport framing
     float mean[3] = {0.0f, 0.0f, 0.0f};
     for (int i = 0; i < nItems; ++i) {
         for (int c = 0; c < 3; ++c) {
@@ -448,17 +430,14 @@ std::vector<std::array<float, 3>> computeUmap3D(const std::vector<float> &embedd
     return result;
 }
 
-ClusterResult clusterEmbeddings(const std::vector<float> &embeddingsFlat,
-                                int nItems, int dim, int requestedK) {
-    ClusterResult res;
-    if (nItems <= 0 || dim <= 0 || static_cast<int>(embeddingsFlat.size()) < nItems * dim)
-        return res;
-    if (nItems == 1) {
-        res.assignments = {0};
-        res.numClusters = 1;
-        res.centroids.emplace_back(embeddingsFlat.begin(), embeddingsFlat.begin() + dim);
-        return res;
-    }
+std::array<float, 3> projectIntoUmap3D(const std::vector<float> &sectionEmbed,
+                                       const std::vector<float> &parentEmbed,
+                                       const std::array<float, 3> &parentPos3D,
+                                       const std::vector<float> &refEmbeddingsFlat,
+                                       const std::vector<std::array<float, 3>> &refCoords3D,
+                                       int nRef, int dim, int sectionIndex, int totalSections) {
+    if (sectionEmbed.size() != static_cast<size_t>(dim) || nRef <= 0)
+        return parentPos3D;
 
     auto dot = [&](const float *a, const float *b) {
         float s = 0.0f;
@@ -467,130 +446,284 @@ ClusterResult clusterEmbeddings(const std::vector<float> &embeddingsFlat,
         return s;
     };
 
-    auto runKMeans = [&](int k) -> ClusterResult {
-        ClusterResult cur;
-        cur.numClusters = k;
-        cur.assignments.assign(nItems, 0);
-        cur.centroids.assign(k, std::vector<float>(dim, 0.0f));
+    // Softmax-weighted k-NN barycentric projection into the 3D UMAP manifold
+    const int k = std::min(5, nRef);
+    std::vector<std::pair<float, int>> sims(nRef);
+    for (int i = 0; i < nRef; ++i)
+        sims[i] = {dot(sectionEmbed.data(), &refEmbeddingsFlat[static_cast<size_t>(i) * dim]), i};
+    std::partial_sort(sims.begin(), sims.begin() + k, sims.end(),
+                      [](const auto &a, const auto &b) { return a.first > b.first; });
 
-        // Deterministic K-Means++ initialization
-        std::mt19937 rng(42 + k);
-        int first = 0;
-        std::copy_n(&embeddingsFlat[static_cast<size_t>(first) * dim], dim, cur.centroids[0].begin());
+    float maxSim = sims[0].first;
+    float wSum = 0.0f;
+    std::array<float, 3> bary = {0.0f, 0.0f, 0.0f};
+    const float temp = 0.08f; // sharp attraction to semantically matching regions in 3D space
+    for (int r = 0; r < k; ++r) {
+        float w = std::exp((sims[r].first - maxSim) / temp);
+        wSum += w;
+        int idx = sims[r].second;
+        bary[0] += w * refCoords3D[idx][0];
+        bary[1] += w * refCoords3D[idx][1];
+        bary[2] += w * refCoords3D[idx][2];
+    }
+    if (wSum > 1e-8f) {
+        bary[0] /= wSum;
+        bary[1] /= wSum;
+        bary[2] /= wSum;
+    } else {
+        bary = parentPos3D;
+    }
 
-        std::vector<float> minDist(nItems, 2.0f);
-        for (int c = 1; c < k; ++c) {
-            float total = 0.0f;
-            for (int i = 0; i < nItems; ++i) {
-                float d = std::max(0.0f, 1.0f - dot(&embeddingsFlat[static_cast<size_t>(i) * dim], cur.centroids[c - 1].data()));
-                if (d < minDist[i])
-                    minDist[i] = d;
-                total += minDist[i];
-            }
-            int picked = c % nItems;
-            if (total > 1e-8f) {
-                std::uniform_real_distribution<float> dist(0.0f, total);
-                float r = dist(rng);
-                float acc = 0.0f;
-                for (int i = 0; i < nItems; ++i) {
-                    acc += minDist[i];
-                    if (acc >= r) {
-                        picked = i;
-                        break;
-                    }
-                }
-            }
-            std::copy_n(&embeddingsFlat[static_cast<size_t>(picked) * dim], dim, cur.centroids[c].begin());
-        }
+    // Add a smooth deterministic 4th-dimension (time) spiral micro-offset around the
+    // semantic anchor so even visually static scenes unfurl into a clear, pickable 4D snake!
+    float tNorm = (totalSections > 1) ? (float(sectionIndex) / float(totalSections - 1) - 0.5f) : 0.0f;
+    float drift = (parentEmbed.size() == static_cast<size_t>(dim))
+        ? std::clamp(1.0f - dot(sectionEmbed.data(), parentEmbed.data()), 0.0f, 1.0f)
+        : 0.25f;
 
-        for (int iter = 0; iter < 30; ++iter) {
-            bool changed = false;
-            for (int i = 0; i < nItems; ++i) {
-                const float *e = &embeddingsFlat[static_cast<size_t>(i) * dim];
-                int bestC = 0;
-                float bestSim = -2.0f;
-                for (int c = 0; c < k; ++c) {
-                    float sim = dot(e, cur.centroids[c].data());
-                    if (sim > bestSim) {
-                        bestSim = sim;
-                        bestC = c;
-                    }
-                }
-                if (cur.assignments[i] != bestC) {
-                    cur.assignments[i] = bestC;
-                    changed = true;
-                }
-            }
-            if (!changed && iter > 0)
-                break;
+    float angle = tNorm * 3.8f;
+    float spiralR = 0.14f + 0.12f * drift;
+    std::array<float, 3> out = {
+        bary[0] * 0.72f + parentPos3D[0] * 0.28f + std::cos(angle) * spiralR,
+        bary[1] * 0.72f + parentPos3D[1] * 0.28f + tNorm * 0.42f,
+        bary[2] * 0.72f + parentPos3D[2] * 0.28f + std::sin(angle) * spiralR,
+    };
+    for (int c = 0; c < 3; ++c)
+        out[c] = std::clamp(out[c], -1.15f, 1.15f);
+    return out;
+}
 
-            std::vector<int> counts(k, 0);
-            for (int c = 0; c < k; ++c)
-                std::fill(cur.centroids[c].begin(), cur.centroids[c].end(), 0.0f);
-            for (int i = 0; i < nItems; ++i) {
-                int c = cur.assignments[i];
-                counts[c]++;
-                const float *e = &embeddingsFlat[static_cast<size_t>(i) * dim];
-                for (int d = 0; d < dim; ++d)
-                    cur.centroids[c][d] += e[d];
-            }
-            for (int c = 0; c < k; ++c) {
-                if (counts[c] == 0)
-                    continue;
-                double norm = 0.0;
-                for (int d = 0; d < dim; ++d)
-                    norm += double(cur.centroids[c][d]) * double(cur.centroids[c][d]);
-                norm = std::sqrt(std::max(norm, 1e-12));
-                for (int d = 0; d < dim; ++d)
-                    cur.centroids[c][d] /= float(norm);
-            }
-        }
-        return cur;
+// ============================================================================
+// Diagonal-Covariance Gaussian Mixture Model (EM) + Akaike Information Criterion
+// ============================================================================
+
+ClusterResult clusterEmbeddingsGmmAic(const std::vector<float> &embeddingsFlat,
+                                      int nItems, int dim, int requestedK) {
+    ClusterResult best;
+    if (nItems <= 0 || dim <= 0 || static_cast<int>(embeddingsFlat.size()) < nItems * dim)
+        return best;
+    if (nItems == 1) {
+        best.assignments = {0};
+        best.responsibilities = {1.0f};
+        best.numClusters = 1;
+        best.centroids.emplace_back(embeddingsFlat.begin(), embeddingsFlat.begin() + dim);
+        return best;
+    }
+
+    // Project into the top 3 PCA dimensions (matching the 3D manifold) and fit
+    // per-component isotropic Gaussians N(mu_k, sigma_k^2 I) via EM, selecting K by
+    // exact Akaike Information Criterion: AIC(K) = 2 * p(K) - 2 * logLik(K),
+    // where p(K) = K * (subDim + 2) - 1 (mean, variance, mixing weight per component).
+    const int subDim = std::clamp(std::min(dim, 3), 1, std::min(dim, nItems - 1));
+    std::vector<float> X;
+    computePcaSubspace(embeddingsFlat, nItems, dim, subDim, X);
+
+    // Normalize subspace scale to unit RMS per dimension for well-scaled log-likelihoods
+    double totalVar = 0.0;
+    for (float v : X)
+        totalVar += double(v) * double(v);
+    double invScale = 1.0 / std::sqrt(std::max(totalVar / double(X.size()), 1e-8));
+    for (float &v : X)
+        v = static_cast<float>(v * invScale);
+
+    constexpr double kTwoPi = 6.28318530717958647692;
+    constexpr double kVarFloor = 0.02;
+
+    struct GmmFit {
+        int K = 1;
+        double logLik = -1e30;
+        double aic = 1e30;
+        std::vector<int> assignments;
+        std::vector<float> responsibilities;
     };
 
-    if (requestedK > 0) {
-        return runKMeans(std::clamp(requestedK, 1, nItems));
-    }
+    auto fitSingleK = [&](int K, uint32_t seed) -> GmmFit {
+        GmmFit fit;
+        fit.K = K;
+        fit.assignments.assign(nItems, 0);
+        fit.responsibilities.assign(nItems, 1.0f);
 
-    // Automatic k selection via mean cosine silhouette score
-    int maxK = std::min(std::max(2, int(std::sqrt(double(nItems)) + 1.0)), std::min(10, nItems));
-    if (nItems <= 3)
-        return runKMeans(std::min(2, nItems));
+        std::vector<double> weights(K, 1.0 / K);
+        std::vector<std::vector<double>> mu(K, std::vector<double>(subDim, 0.0));
+        std::vector<double> var(K, 0.5);
 
-    std::vector<float> distMat;
-    computePairwiseCosineDist(embeddingsFlat, nItems, dim, distMat);
+        // K-Means++ initialization in PCA subspace
+        std::mt19937 rng(seed);
+        int first = static_cast<int>(rng() % static_cast<uint32_t>(nItems));
+        for (int d = 0; d < subDim; ++d)
+            mu[0][d] = X[static_cast<size_t>(first) * subDim + d];
 
-    double bestSil = -2.0;
-    ClusterResult bestRes;
-    for (int k = 2; k <= maxK; ++k) {
-        ClusterResult cand = runKMeans(k);
-        double silSum = 0.0;
+        std::vector<double> minD2(nItems, 1e30);
+        for (int c = 1; c < K; ++c) {
+            double total = 0.0;
+            for (int i = 0; i < nItems; ++i) {
+                double d2 = 0.0;
+                for (int d = 0; d < subDim; ++d) {
+                    double diff = X[static_cast<size_t>(i) * subDim + d] - mu[c - 1][d];
+                    d2 += diff * diff;
+                }
+                if (d2 < minD2[i]) minD2[i] = d2;
+                total += minD2[i];
+            }
+            int picked = c % nItems;
+            if (total > 1e-12) {
+                std::uniform_real_distribution<double> u(0.0, total);
+                double r = u(rng), acc = 0.0;
+                for (int i = 0; i < nItems; ++i) {
+                    acc += minD2[i];
+                    if (acc >= r) { picked = i; break; }
+                }
+            }
+            for (int d = 0; d < subDim; ++d)
+                mu[c][d] = X[static_cast<size_t>(picked) * subDim + d];
+        }
+
+        // EM iterations
+        std::vector<std::vector<double>> gamma(nItems, std::vector<double>(K, 1.0 / K));
+        double prevLL = -1e30;
+
+        for (int iter = 0; iter < 60; ++iter) {
+            double ll = 0.0;
+            for (int i = 0; i < nItems; ++i) {
+                const float *xi = &X[static_cast<size_t>(i) * subDim];
+                double maxLogP = -1e30;
+                std::vector<double> logP(K);
+                for (int k = 0; k < K; ++k) {
+                    double v = std::max(var[k], kVarFloor);
+                    double sq = 0.0;
+                    for (int d = 0; d < subDim; ++d) {
+                        double diff = double(xi[d]) - mu[k][d];
+                        sq += diff * diff;
+                    }
+                    double lp = std::log(std::max(weights[k], 1e-8)) -
+                                0.5 * (double(subDim) * std::log(kTwoPi * v) + sq / v);
+                    logP[k] = lp;
+                    if (lp > maxLogP) maxLogP = lp;
+                }
+                double sumExp = 0.0;
+                for (int k = 0; k < K; ++k)
+                    sumExp += std::exp(logP[k] - maxLogP);
+                double logDenom = maxLogP + std::log(std::max(sumExp, 1e-30));
+                ll += logDenom;
+                for (int k = 0; k < K; ++k)
+                    gamma[i][k] = std::exp(logP[k] - logDenom);
+            }
+
+            fit.logLik = ll;
+            if (iter > 2 && std::fabs(ll - prevLL) < 1e-4)
+                break;
+            prevLL = ll;
+
+            for (int k = 0; k < K; ++k) {
+                double nk = 0.0;
+                for (int i = 0; i < nItems; ++i)
+                    nk += gamma[i][k];
+                if (nk < 1e-4) {
+                    weights[k] = 1e-4;
+                    continue;
+                }
+                weights[k] = nk / double(nItems);
+                for (int d = 0; d < subDim; ++d) {
+                    double m = 0.0;
+                    for (int i = 0; i < nItems; ++i)
+                        m += gamma[i][k] * X[static_cast<size_t>(i) * subDim + d];
+                    mu[k][d] = m / nk;
+                }
+                double vSum = 0.0;
+                for (int i = 0; i < nItems; ++i) {
+                    double sq = 0.0;
+                    for (int d = 0; d < subDim; ++d) {
+                        double diff = X[static_cast<size_t>(i) * subDim + d] - mu[k][d];
+                        sq += diff * diff;
+                    }
+                    vSum += gamma[i][k] * sq;
+                }
+                var[k] = std::max(vSum / (nk * double(subDim)), kVarFloor);
+            }
+        }
+
         for (int i = 0; i < nItems; ++i) {
-            int ci = cand.assignments[i];
-            std::vector<double> sumDist(k, 0.0);
-            std::vector<int> cnt(k, 0);
-            for (int j = 0; j < nItems; ++j) {
-                if (j == i) continue;
-                int cj = cand.assignments[j];
-                sumDist[cj] += distMat[static_cast<size_t>(i) * nItems + j];
-                cnt[cj]++;
+            int bestC = 0;
+            double bestG = -1.0;
+            for (int k = 0; k < K; ++k) {
+                if (gamma[i][k] > bestG) {
+                    bestG = gamma[i][k];
+                    bestC = k;
+                }
             }
-            double aVal = (cnt[ci] > 0) ? (sumDist[ci] / cnt[ci]) : 0.0;
-            double bVal = 2.0;
-            for (int c = 0; c < k; ++c) {
-                if (c == ci || cnt[c] == 0) continue;
-                bVal = std::min(bVal, sumDist[c] / cnt[c]);
-            }
-            double denom = std::max(aVal, bVal);
-            silSum += (denom > 1e-8) ? ((bVal - aVal) / denom) : 0.0;
+            fit.assignments[i] = bestC;
+            fit.responsibilities[i] = static_cast<float>(bestG);
         }
-        double meanSil = silSum / double(nItems);
-        if (meanSil > bestSil) {
-            bestSil = meanSil;
-            bestRes = std::move(cand);
+
+        // Textbook Akaike Information Criterion: AIC = 2 * p - 2 * logLik
+        const double p = double(K * (subDim + 2) - 1);
+        fit.aic = 2.0 * p - 2.0 * fit.logLik;
+        return fit;
+    };
+
+    auto bestFitForK = [&](int K) -> GmmFit {
+        GmmFit bestK;
+        const int restarts = (K == 1) ? 1 : 4;
+        for (int r = 0; r < restarts; ++r) {
+            GmmFit cand = fitSingleK(K, 1009u + uint32_t(K) * 97u + uint32_t(r) * 7919u);
+            if (cand.logLik > bestK.logLik)
+                bestK = std::move(cand);
+        }
+        return bestK;
+    };
+
+    GmmFit chosen;
+    if (requestedK > 0) {
+        int K = std::clamp(requestedK, 1, nItems);
+        chosen = bestFitForK(K);
+        best.aicByK = {chosen.aic};
+    } else {
+        int maxK = std::min(std::max(2, int(std::sqrt(double(nItems)) + 2.0)), std::min(10, std::max(1, nItems / 2)));
+        chosen.aic = std::numeric_limits<double>::infinity();
+        for (int K = 1; K <= maxK; ++K) {
+            GmmFit cand = bestFitForK(K);
+            best.aicByK.push_back(cand.aic);
+            if (cand.aic < chosen.aic)
+                chosen = std::move(cand);
         }
     }
-    return bestRes;
+
+    // Compact any empty components so cluster IDs are contiguous 0..numClusters-1
+    std::vector<int> remap(chosen.K, -1);
+    int nextId = 0;
+    for (int i = 0; i < nItems; ++i) {
+        int c = chosen.assignments[i];
+        if (remap[c] < 0)
+            remap[c] = nextId++;
+        chosen.assignments[i] = remap[c];
+    }
+
+    best.numClusters = nextId;
+    best.assignments = std::move(chosen.assignments);
+    best.responsibilities = std::move(chosen.responsibilities);
+    best.bestAic = chosen.aic;
+    best.logLikelihood = chosen.logLik;
+
+    // Compute unit-normalized cluster centroids in the original 1024-dim space
+    best.centroids.assign(best.numClusters, std::vector<float>(dim, 0.0f));
+    std::vector<int> counts(best.numClusters, 0);
+    for (int i = 0; i < nItems; ++i) {
+        int c = best.assignments[i];
+        counts[c]++;
+        const float *e = &embeddingsFlat[static_cast<size_t>(i) * dim];
+        for (int d = 0; d < dim; ++d)
+            best.centroids[c][d] += e[d];
+    }
+    for (int c = 0; c < best.numClusters; ++c) {
+        if (counts[c] == 0) continue;
+        double norm = 0.0;
+        for (int d = 0; d < dim; ++d)
+            norm += double(best.centroids[c][d]) * double(best.centroids[c][d]);
+        norm = std::sqrt(std::max(norm, 1e-12));
+        for (int d = 0; d < dim; ++d)
+            best.centroids[c][d] /= float(norm);
+    }
+    return best;
 }
 
 } // namespace nebula

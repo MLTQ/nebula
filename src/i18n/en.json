@@ -1,8 +1,9 @@
 {
   "%n items": { "one": "%n item", "other": "%n items" },
+  "%n videos": { "one": "%n video", "other": "%n videos" },
   "%n selected": { "one": "%n selected", "other": "%n selected" },
   "%1 — %n files to move": { "one": "%1 — %n file to move", "other": "%1 — %n files to move" },
   "Moved %n files on disk. Press Ctrl+Z to undo.": { "one": "Moved %n file on disk. Press Ctrl+Z to undo.", "other": "Moved %n files on disk. Press Ctrl+Z to undo." },
   "Undid \"%1\" (%n files restored).": { "one": "Undid \"%1\" (%n file restored).", "other": "Undid \"%1\" (%n files restored)." },
-  "Redid \"%1\" (%n files moved).": { "one": "Redid \"%1\" (%n file moved).", "other": "Redid \"%1\" (%n files moved)." }
+  "Redid \"%1\" (%n files moved).": { "one": "Redid \"%1\" (%n file moved).", "other": "Redid \"%1\" (%n file moved)." }
 }

@@ -1,15 +1,19 @@
 #include "indexer.h"
+#include "organizer.h"
 #include "umap_cuda.h"
 
+#include <QBuffer>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
@@ -19,6 +23,15 @@
 namespace nebula {
 
 namespace {
+
+float dotVec(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size() || a.empty())
+        return 0.0f;
+    float s = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i)
+        s += a[i] * b[i];
+    return s;
+}
 
 std::vector<float> normalizeVec(const std::vector<float> &v) {
     if (v.empty())
@@ -56,7 +69,6 @@ QString cleanTitleFromPath(const QString &path) {
 }
 
 double parseTimestampSec(const QString &ts) {
-    // Supports HH:MM:SS,mmm or HH:MM:SS.mmm or MM:SS.mmm
     QString s = ts.trimmed();
     s.replace(',', '.');
     const QStringList parts = s.split(':');
@@ -85,10 +97,73 @@ QString findTool(const QString &name) {
     return {};
 }
 
+const QStringList &semanticConceptVocabulary() {
+    static const QStringList concepts = {
+        "Bigfoot & Cryptids",
+        "Forest & Wilderness",
+        "Podcast & Studio Talk",
+        "Cooking & Food",
+        "Baking & Sourdough",
+        "Coffee & Espresso",
+        "Ocean & Sailing",
+        "Underwater & Coral Reef",
+        "Coding & GPU Kernels",
+        "Linux & Desktop Setup",
+        "Rocket & Spaceflight",
+        "Deep Space & Astronomy",
+        "Mountains & Hiking",
+        "City & Street Scene",
+        "Music & Live Concert",
+        "Cars & Motorsport",
+        "Wildlife & Animals",
+        "Sports & Fitness",
+        "Movies & Animation",
+        "News & Commentary",
+        "Tutorials & Education",
+        "Comedy & Sketches",
+        "History & Documentary",
+        "Art & Visual Design",
+        "Science & Engineering",
+        "Travel & Scenery",
+        "Gaming & Esports",
+        "Mystery & Paranormal",
+        "Sunset & Landscape",
+        "Screen Recording & UI"
+    };
+    return concepts;
+}
+
 } // namespace
 
 MediaIndexer::MediaIndexer(ClipstralEngine &engine, BpeTokenizer &tokenizer, MediaStore &store)
     : m_engine(engine), m_tokenizer(tokenizer), m_store(store) {}
+
+void MediaIndexer::ensureConceptBank() {
+    if (!m_concepts.empty() || !m_engine.isLoaded() || !m_tokenizer.isLoaded())
+        return;
+    const auto &vocab = semanticConceptVocabulary();
+    m_concepts.reserve(vocab.size());
+    for (const QString &label : vocab) {
+        auto emb = m_engine.encodeText(m_tokenizer.encode(label));
+        if (emb.size() == ClipstralEngine::kEmbedDim)
+            m_concepts.push_back({label, std::move(emb)});
+    }
+}
+
+std::pair<QString, float> MediaIndexer::bestConceptLabel(const std::vector<float> &embed) const {
+    if (m_concepts.empty() || embed.size() != ClipstralEngine::kEmbedDim)
+        return {"Section", 0.0f};
+    int bestIdx = 0;
+    float bestSim = -2.0f;
+    for (int i = 0; i < static_cast<int>(m_concepts.size()); ++i) {
+        float s = dotVec(embed, m_concepts[i].embed);
+        if (s > bestSim) {
+            bestSim = s;
+            bestIdx = i;
+        }
+    }
+    return {m_concepts[bestIdx].label, std::max(0.0f, bestSim)};
+}
 
 bool MediaIndexer::isVideoFile(const QString &path) {
     static const QStringList exts = {"mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "flv", "wmv", "mpg", "mpeg"};
@@ -138,7 +213,6 @@ std::vector<ParsedCue> MediaIndexer::parseSubtitlesToChunks(const QString &rawTe
             }
             QString cueText = textLines.join(' ').trimmed();
             if (!cueText.isEmpty()) {
-                // Skip exact consecutive duplicates (common in rolling YouTube VTT captions)
                 if (atomicCues.empty() || atomicCues.back().text != cueText)
                     atomicCues.push_back({start, end, cueText});
             }
@@ -147,7 +221,6 @@ std::vector<ParsedCue> MediaIndexer::parseSubtitlesToChunks(const QString &rawTe
         }
     }
 
-    // Plain-text fallback (.txt transcript without timestamps)
     if (!hasTimedCues) {
         QString cleaned = stripHtmlTags(rawText);
         if (cleaned.isEmpty())
@@ -171,7 +244,6 @@ std::vector<ParsedCue> MediaIndexer::parseSubtitlesToChunks(const QString &rawTe
         return atomicCues;
     }
 
-    // Merge short cues into semantic ~45s / ~480-char chunks
     std::vector<ParsedCue> merged;
     ParsedCue cur;
     bool active = false;
@@ -237,6 +309,16 @@ bool MediaIndexer::probeMedia(const QString &path, double &durationSec, int &wid
     return width > 0 && height > 0;
 }
 
+QByteArray MediaIndexer::encodeRgbFrameToJpeg(const uint8_t *rgb, int width, int height) {
+    QImage img(rgb, width, height, width * 3, QImage::Format_RGB888);
+    QImage scaled = (width > 320) ? img.scaledToWidth(320, Qt::SmoothTransformation) : img.copy();
+    QByteArray jpg;
+    QBuffer buf(&jpg);
+    buf.open(QIODevice::WriteOnly);
+    scaled.save(&buf, "JPEG", 82);
+    return jpg;
+}
+
 QByteArray MediaIndexer::extractThumbnail(const QString &path, double seekSec, bool isImage) {
     const QString ffmpeg = findTool("ffmpeg");
     if (ffmpeg.isEmpty())
@@ -260,10 +342,8 @@ QByteArray MediaIndexer::extractThumbnail(const QString &path, double seekSec, b
         return {};
     }
     QByteArray out = proc.readAllStandardOutput();
-    if (out.isEmpty() && !isImage && seekSec > 0.5) {
-        // Fallback: seek to 0 for very short clips
+    if (out.isEmpty() && !isImage && seekSec > 0.5)
         return extractThumbnail(path, 0.0, true);
-    }
     return out;
 }
 
@@ -302,7 +382,6 @@ bool MediaIndexer::extractVideoFramesRgb(const QString &path, double durationSec
     const size_t frameBytes = static_cast<size_t>(targetW) * targetH * 3;
     outRgb.clear();
 
-    // Fast seek-based uniform sampling for long videos (> 45s) avoids decoding the entire file!
     if (durationSec > 45.0) {
         outRgb.reserve(frameBytes * static_cast<size_t>(numFrames));
         for (int i = 0; i < numFrames; ++i) {
@@ -328,7 +407,6 @@ bool MediaIndexer::extractVideoFramesRgb(const QString &path, double durationSec
         return actualFrames > 0;
     }
 
-    // Single-pass fps filter for short/medium clips
     QString vf;
     if (durationSec > 0.25) {
         double fps = double(numFrames) / durationSec;
@@ -364,7 +442,6 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
     QFileInfo fi(path);
     const QString stem = fi.absolutePath() + "/" + fi.completeBaseName();
 
-    // 1. Check sidecar subtitle / transcript files (instant, zero cost)
     const QStringList sidecars = {
         stem + ".srt", stem + ".en.srt", stem + ".vtt", stem + ".en.vtt", stem + ".txt"
     };
@@ -377,7 +454,6 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
         }
     }
 
-    // 2. Check embedded subtitle stream in container (.mkv / .mp4)
     if (hasEmbeddedSubs) {
         const QString ffmpeg = findTool("ffmpeg");
         if (!ffmpeg.isEmpty()) {
@@ -391,7 +467,6 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
         }
     }
 
-    // 3. Optional local CUDA speech transcription (whisper-cli / whisper)
     if (!options.transcribeSpeech)
         return {};
 
@@ -416,7 +491,6 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
     QProcess wProc;
     const QString exeName = QFileInfo(whisperExe).fileName();
     if (exeName.contains("whisper-cli") || exeName.contains("whisper-cpp")) {
-        // whisper.cpp CLI
         const QString outPrefix = tmpDir.filePath("transcript");
         wProc.start(whisperExe, {"-f", wavPath, "-osrt", "-of", outPrefix});
         if (wProc.waitForFinished(600000) && wProc.exitCode() == 0) {
@@ -425,7 +499,6 @@ QString MediaIndexer::extractSubtitlesOrTranscript(const QString &path, bool has
                 return QString::fromUtf8(sf.readAll());
         }
     } else {
-        // OpenAI whisper CLI on CUDA
         wProc.start(whisperExe, {
             wavPath,
             "--model", options.whisperModel,
@@ -462,6 +535,8 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         return false;
     }
 
+    ensureConceptBank();
+
     QStringList files;
     QDirIterator it(root.absolutePath(), QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
@@ -491,7 +566,7 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         const int64_t sizeBytes = fi.size();
         const bool isImg = isImageFile(path);
 
-        if (!options.forceReindex && m_store.isUpToDate(fi.absoluteFilePath(), mtime, sizeBytes, false)) {
+        if (!options.forceReindex && m_store.isUpToDate(fi.absoluteFilePath(), mtime, sizeBytes, true)) {
             prog.skipped++;
             prog.stage = "Cached";
             if (onProgress)
@@ -527,6 +602,7 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         item.thumbnailJpg = extractThumbnail(path, durationSec * 0.25, isImg);
 
         std::vector<uint8_t> rgb;
+        int actualFrames = 0;
         if (isImg) {
             if (!extractImageRgb(path, targetW, targetH, rgb)) {
                 prog.failed++;
@@ -534,7 +610,6 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
             }
             item.visualEmbed = m_engine.encodeImageRgb(rgb.data(), targetH, targetW);
         } else {
-            int actualFrames = 0;
             if (!extractVideoFramesRgb(path, durationSec, options.videoFrames, targetW, targetH, rgb, actualFrames)) {
                 prog.failed++;
                 continue;
@@ -550,7 +625,6 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
             continue;
         }
 
-        // Embed filename/title + subtitles/transcripts into the same 1024-dim Clipstral space
         const QString titleText = cleanTitleFromPath(path);
         std::vector<float> titleEmbed;
         if (!titleText.isEmpty())
@@ -566,7 +640,8 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
             if (onProgress)
                 onProgress(prog);
 
-            auto cues = parseSubtitlesToChunks(rawSubs);
+            double chunkTarget = std::clamp(durationSec / 6.0, 1.5, 45.0);
+            auto cues = parseSubtitlesToChunks(rawSubs, chunkTarget);
             std::vector<float> meanChunk(ClipstralEngine::kEmbedDim, 0.0f);
             int validChunks = 0;
             QStringList previewParts;
@@ -604,13 +679,68 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
                 : blendNormalized(item.visualEmbed, 0.85f, titleEmbed, 0.15f);
         }
 
+        // Build per-section 4D snake embeddings, thumbnails, and zero-shot concept labels for videos
+        if (!isImg && actualFrames > 0) {
+            prog.stage = "Embedding 4D snake sections";
+            if (onProgress)
+                onProgress(prog);
+
+            const int numSections = std::clamp(std::min(options.videoSections, actualFrames), 2, actualFrames);
+            const size_t frameBytes = static_cast<size_t>(targetW) * targetH * 3;
+            const double safeDur = std::max(durationSec, 0.1);
+
+            for (int s = 0; s < numSections; ++s) {
+                int fStart = (s * actualFrames) / numSections;
+                int fEnd = std::max(fStart + 1, ((s + 1) * actualFrames) / numSections);
+                int fMid = std::clamp((fStart + fEnd) / 2, 0, actualFrames - 1);
+
+                VideoSection sec;
+                sec.sectionIndex = s;
+                sec.startSec = safeDur * double(s) / double(numSections);
+                sec.endSec = safeDur * double(s + 1) / double(numSections);
+
+                const uint8_t *framePtr = rgb.data() + static_cast<size_t>(fMid) * frameBytes;
+                sec.thumbnailJpg = encodeRgbFrameToJpeg(framePtr, targetW, targetH);
+
+                // Encode the section's representative frame via Clipstral's vision tower (~13 ms on RTX 4090)
+                sec.visualEmbed = m_engine.encodeImageRgb(framePtr, targetH, targetW);
+
+                // Gather overlapping transcript chunks for this time slice
+                std::vector<float> secTextAcc(ClipstralEngine::kEmbedDim, 0.0f);
+                int secChunks = 0;
+                QStringList secSnips;
+                for (const auto &ch : item.chunks) {
+                    bool overlaps = (ch.endSec >= sec.startSec - 1.5 && ch.startSec <= sec.endSec + 1.5);
+                    if (overlaps && ch.embed.size() == ClipstralEngine::kEmbedDim) {
+                        for (int d = 0; d < ClipstralEngine::kEmbedDim; ++d)
+                            secTextAcc[d] += ch.embed[d];
+                        ++secChunks;
+                        secSnips.append(ch.text);
+                    }
+                }
+                if (secChunks > 0) {
+                    sec.textEmbed = normalizeVec(secTextAcc);
+                    sec.snippet = secSnips.join(" ").left(200);
+                    sec.combinedEmbed = blendNormalized(sec.visualEmbed, 0.55f, sec.textEmbed, 0.45f);
+                } else {
+                    sec.textEmbed = item.textEmbed;
+                    sec.combinedEmbed = sec.visualEmbed;
+                }
+
+                auto [lbl, sc] = bestConceptLabel(sec.combinedEmbed);
+                sec.semanticLabel = lbl;
+                sec.labelScore = sc;
+                item.sections.push_back(std::move(sec));
+            }
+        }
+
         m_store.upsertItem(item);
         prog.indexed++;
     }
 
     m_store.pruneMissingFiles(root.absolutePath());
 
-    prog.stage = "Computing 3D UMAP layout";
+    prog.stage = "Computing 3D UMAP & GMM-AIC clusters";
     if (onProgress)
         onProgress(prog);
 
@@ -621,6 +751,8 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
     auto items = m_store.loadAll(rootDir);
     if (items.empty())
         return true;
+
+    ensureConceptBank();
 
     constexpr int D = ClipstralEngine::kEmbedDim;
     const int n = static_cast<int>(items.size());
@@ -637,27 +769,113 @@ bool MediaIndexer::recomputeLayout(const QString &rootDir, const QString &embedd
         else if (src->size() != D && items[i].visualEmbed.size() == D)
             src = &items[i].visualEmbed;
 
-        if (src->size() == D) {
+        if (src->size() == D)
             std::copy(src->begin(), src->end(), &flat[static_cast<size_t>(i) * D]);
-        }
     }
 
     UmapParams up;
     up.nNeighbors = std::clamp(std::min(12, n - 1), 2, 15);
     up.epochs = (n < 200) ? 260 : 200;
     auto coords = computeUmap3D(flat, n, D, up);
-    auto clusters = clusterEmbeddings(flat, n, D, 0);
+
+    // Gaussian Mixture Model with Akaike Information Criterion (AIC) automatic cluster selection!
+    auto gmm = clusterEmbeddingsGmmAic(flat, n, D, 0);
+
+    // Zero-shot label each GMM cluster centroid cleanly
+    std::vector<QString> clusterNames(static_cast<size_t>(std::max(gmm.numClusters, 1)));
+    QSet<QString> usedLabels;
+    for (int c = 0; c < gmm.numClusters; ++c) {
+        if (!m_concepts.empty() && c < static_cast<int>(gmm.centroids.size())) {
+            int bestIdx = -1;
+            float bestSim = -2.0f;
+            for (int t = 0; t < static_cast<int>(m_concepts.size()); ++t) {
+                float s = dotVec(gmm.centroids[c], m_concepts[t].embed);
+                if (s > bestSim && !usedLabels.contains(m_concepts[t].label)) {
+                    bestSim = s;
+                    bestIdx = t;
+                }
+            }
+            if (bestIdx >= 0 && bestSim > 0.14f) {
+                clusterNames[c] = m_concepts[bestIdx].label;
+                usedLabels.insert(m_concepts[bestIdx].label);
+            } else {
+                clusterNames[c] = QString("Cluster %1").arg(c + 1);
+            }
+        } else {
+            clusterNames[c] = QString("Cluster %1").arg(c + 1);
+        }
+    }
 
     std::vector<float> px(n), py(n), pz(n);
+    std::vector<QString> itemClusterLabels(n);
+    std::vector<ClusterInfo> summary(static_cast<size_t>(gmm.numClusters));
+    for (int c = 0; c < gmm.numClusters; ++c) {
+        summary[c].clusterId = c;
+        summary[c].label = clusterNames[c];
+        summary[c].aicScore = gmm.bestAic;
+    }
+
     for (int i = 0; i < n; ++i) {
         px[i] = coords[i][0];
         py[i] = coords[i][1];
         pz[i] = coords[i][2];
+        int c = gmm.assignments[i];
+        itemClusterLabels[i] = (c >= 0 && c < gmm.numClusters) ? clusterNames[c] : QString("Unsorted");
+        if (c >= 0 && c < gmm.numClusters) {
+            summary[c].memberCount++;
+            summary[c].centerX += px[i];
+            summary[c].centerY += py[i];
+            summary[c].centerZ += pz[i];
+        }
     }
-    if (!m_store.updateLayoutAndClusters(ids, px, py, pz, clusters.assignments)) {
-        errorOut = "Failed to save UMAP coordinates to SQLite";
+
+    for (auto &ci : summary) {
+        if (ci.memberCount > 0) {
+            ci.centerX /= float(ci.memberCount);
+            ci.centerY /= float(ci.memberCount);
+            ci.centerZ /= float(ci.memberCount);
+        }
+    }
+    // Compute 3D bounding radius for each GMM cluster envelope
+    for (int i = 0; i < n; ++i) {
+        int c = gmm.assignments[i];
+        if (c >= 0 && c < gmm.numClusters) {
+            float dx = px[i] - summary[c].centerX;
+            float dy = py[i] - summary[c].centerY;
+            float dz = pz[i] - summary[c].centerZ;
+            float dist = std::sqrt(dx * dx + dy * dy + dz * dz) + 0.14f;
+            summary[c].radius = std::max(summary[c].radius, dist);
+        }
+    }
+
+    if (!m_store.updateLayoutAndClusters(ids, px, py, pz, gmm.assignments, gmm.responsibilities, itemClusterLabels)) {
+        errorOut = "Failed to save UMAP & GMM-AIC clusters to SQLite";
         return false;
     }
+    m_store.saveClusterSummary(rootDir, gmm.bestAic, summary);
+
+    // Project every video's 4D snake sections into the same 3D UMAP space!
+    std::vector<int64_t> secIds;
+    std::vector<float> sx, sy, sz;
+    for (int i = 0; i < n; ++i) {
+        const auto &it = items[i];
+        const auto &parentEmb = (embeddingMode == "visual" && it.visualEmbed.size() == D) ? it.visualEmbed
+                              : (embeddingMode == "transcript" && it.textEmbed.size() == D) ? it.textEmbed
+                              : it.combinedEmbed;
+        const int totalSec = static_cast<int>(it.sections.size());
+        for (int s = 0; s < totalSec; ++s) {
+            const auto &sec = it.sections[s];
+            const auto &secEmb = (embeddingMode == "visual" && sec.visualEmbed.size() == D) ? sec.visualEmbed
+                               : (embeddingMode == "transcript" && sec.textEmbed.size() == D) ? sec.textEmbed
+                               : (sec.combinedEmbed.size() == D ? sec.combinedEmbed : sec.visualEmbed);
+            auto p3 = projectIntoUmap3D(secEmb, parentEmb, coords[i], flat, coords, n, D, s, totalSec);
+            secIds.push_back(sec.id);
+            sx.push_back(p3[0]);
+            sy.push_back(p3[1]);
+            sz.push_back(p3[2]);
+        }
+    }
+    m_store.updateSectionPositions(secIds, sx, sy, sz);
     return true;
 }
 

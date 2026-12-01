@@ -1,5 +1,5 @@
 pkgname=nebula
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Native CUDA 3D multimodal media explorer and organizer powered by Clipstral'
 arch=('x86_64')

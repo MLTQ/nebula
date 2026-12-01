@@ -18,6 +18,35 @@ struct TranscriptChunk {
     std::vector<float> embed;
 };
 
+struct VideoSection {
+    int64_t id = 0;
+    int64_t mediaId = 0;
+    int sectionIndex = 0;
+    double startSec = 0.0;
+    double endSec = 0.0;
+    QByteArray thumbnailJpg;
+    std::vector<float> visualEmbed;
+    std::vector<float> textEmbed;
+    std::vector<float> combinedEmbed;
+    QString semanticLabel;
+    float labelScore = 0.0f;
+    QString snippet;
+    float posX = 0.0f;
+    float posY = 0.0f;
+    float posZ = 0.0f;
+};
+
+struct ClusterInfo {
+    int clusterId = 0;
+    QString label;
+    int memberCount = 0;
+    float centerX = 0.0f;
+    float centerY = 0.0f;
+    float centerZ = 0.0f;
+    float radius = 0.25f;
+    double aicScore = 0.0;
+};
+
 struct MediaItem {
     int64_t id = 0;
     QString path;
@@ -38,7 +67,10 @@ struct MediaItem {
     float posY = 0.0f;
     float posZ = 0.0f;
     int clusterId = -1;
+    float clusterProb = 1.0f;
+    QString clusterLabel;
     std::vector<TranscriptChunk> chunks;
+    std::vector<VideoSection> sections;
 };
 
 struct MoveEntry {
@@ -56,7 +88,7 @@ struct MoveBatch {
 };
 
 // SQLite-backed library storing media metadata, thumbnails, visual & transcript
-// embeddings, 3D UMAP coordinates, and atomic organizer undo history.
+// embeddings, 4D snake video sections, GMM+AIC clusters, and atomic undo history.
 class MediaStore {
 public:
     MediaStore();
@@ -69,21 +101,35 @@ public:
     void close();
     bool isOpen() const { return m_db != nullptr; }
 
-    // Returns true if a file with exact (path, mtime, sizeBytes) is already indexed.
-    bool isUpToDate(const QString &path, int64_t mtime, int64_t sizeBytes, bool requireTranscript) const;
+    // Returns true if a file with exact (path, mtime, sizeBytes) is already indexed
+    // and (when requireSections is true for videos) already has 4D snake sections.
+    bool isUpToDate(const QString &path, int64_t mtime, int64_t sizeBytes,
+                    bool requireSections = true) const;
 
-    // Inserts or replaces a media item and its transcript chunks atomically.
+    // Inserts or replaces a media item, its transcript chunks, and its video sections atomically.
     int64_t upsertItem(const MediaItem &item);
 
     // Loads all media items (optionally filtered to a root directory prefix).
     std::vector<MediaItem> loadAll(const QString &rootDirPrefix = {}) const;
 
-    // Updates 3D UMAP coordinates & cluster assignments in a single transaction.
+    // Updates 3D UMAP coordinates, GMM cluster assignments/posteriors/labels, and section 3D paths.
     bool updateLayoutAndClusters(const std::vector<int64_t> &ids,
                                  const std::vector<float> &posX,
                                  const std::vector<float> &posY,
                                  const std::vector<float> &posZ,
-                                 const std::vector<int> &clusters);
+                                 const std::vector<int> &clusters,
+                                 const std::vector<float> &clusterProbs = {},
+                                 const std::vector<QString> &clusterLabels = {});
+
+    // Updates 3D coordinates for video sections (4D snake trajectories) in a single transaction.
+    bool updateSectionPositions(const std::vector<int64_t> &sectionIds,
+                                const std::vector<float> &posX,
+                                const std::vector<float> &posY,
+                                const std::vector<float> &posZ);
+
+    // Saves/loads GMM+AIC cluster summary metadata.
+    bool saveClusterSummary(const QString &rootDir, double aicScore, const std::vector<ClusterInfo> &clusters);
+    std::vector<ClusterInfo> loadClusterSummary(const QString &rootDir) const;
 
     // Updates a file's path/folder/filename after an organizer move.
     bool updateItemPath(int64_t mediaId, const QString &newPath);
@@ -101,6 +147,7 @@ public:
 
 private:
     bool execSql(const char *sql, QString &errorOut);
+    void ensureColumn(const char *table, const char *colName, const char *colDef);
 
     sqlite3 *m_db = nullptr;
 };

@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Floating info & transcript quote card anchored cleanly beside the hovered 3D thumbnail.
+// Floating info, semantic label, and transcript quote card anchored beside the hovered 3D thumbnail.
 Rectangle {
     id: card
     property var info: ({})
@@ -14,25 +14,22 @@ Rectangle {
     property bool organizerMode: false
 
     visible: info && info.valid === true
-    width: Math.min(340, Math.max(220, contentCol.implicitWidth + 24))
+    width: Math.min(350, Math.max(230, contentCol.implicitWidth + 24))
     height: contentCol.implicitHeight + 20
 
-    // Keep card cleanly beside the enlarged thumbnail without clipping past edges
     x: {
         var preferRight = anchorX + 125
         if (preferRight + width + 16 < boundsWidth)
             return preferRight
         return Math.max(16, anchorX - width - 125)
     }
-    y: Math.max(76, Math.min(boundsHeight - height - 56, anchorY - height * 0.5))
+    y: Math.max(76, Math.min(boundsHeight - height - 170, anchorY - height * 0.5))
 
     radius: theme.radius
     color: Qt.rgba(0.065, 0.072, 0.095, 0.94)
-    border.color: (info && (info.isMatch || info.selected)) ? theme.accent : Qt.rgba(1, 1, 1, 0.14)
+    border.color: (info && (info.isMatch || info.selected || info.isSection)) ? theme.accent : Qt.rgba(1, 1, 1, 0.14)
     border.width: 1
     z: 20
-
-    Behavior on opacity { NumberAnimation { duration: 100 } }
 
     ColumnLayout {
         id: contentCol
@@ -72,19 +69,20 @@ Rectangle {
 
         Text {
             Layout.fillWidth: true
-            color: "#8e99ae"
+            color: card.info.isSection ? theme.accent : "#8e99ae"
             font.pixelSize: 11
+            font.weight: card.info.isSection ? Font.DemiBold : Font.Normal
             elide: Text.ElideRight
             text: {
                 var parts = []
                 if (card.info.folder) parts.push(card.info.folder)
                 if (card.info.duration) parts.push(card.info.duration)
-                if (card.info.resolution) parts.push(card.info.resolution)
+                if (!card.info.isSection && card.info.resolution) parts.push(card.info.resolution)
                 return parts.join("  ·  ")
             }
         }
 
-        // Matched transcript quote & timestamp (shines for Bigfoot podcasts!)
+        // Matched transcript quote & timestamp
         Rectangle {
             visible: (card.info.snippet || "").length > 0
             Layout.fillWidth: true
@@ -121,9 +119,11 @@ Rectangle {
         Text {
             color: "#6b778d"
             font.pixelSize: 10
-            text: card.organizerMode
-                ? qsTr("Click: toggle selection · Double-click: open in video player")
-                : qsTr("Click to open in default video player")
+            text: card.info.isSection
+                ? qsTr("Click section to play from %1").arg(card.info.timestamp || "0:00")
+                : (card.organizerMode
+                    ? qsTr("Click: toggle selection · Double-click: play video")
+                    : qsTr("Click: blow up 4D snake · Double-click / Space: play video"))
         }
     }
 }

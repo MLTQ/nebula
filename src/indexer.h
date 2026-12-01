@@ -14,7 +14,8 @@ namespace nebula {
 struct IndexOptions {
     int maxImageSide = 448;
     int videoFrames = 16;
-    bool transcribeSpeech = false;
+    int videoSections = 8;        // Number of 4D snake time sections per video
+    bool transcribeSpeech = true; // Whisper speech-to-text enabled by default
     bool includeImages = true;
     bool forceReindex = false;
     QString whisperModel = "base";
@@ -36,27 +37,24 @@ struct ParsedCue {
     QString text;
 };
 
-// Recursively scans media directories, extracts keyframes and thumbnails via
-// ffmpeg/ffprobe, reads subtitles or runs Whisper transcription, embeds via
-// ClipstralEngine on CUDA, and updates MediaStore + 3D UMAP layout.
+// Recursively scans media directories, extracts keyframes, per-section 4D snake
+// embeddings & labels, thumbnails via ffmpeg/ffprobe, reads subtitles or runs
+// Whisper transcription by default, and computes 3D UMAP + GMM-AIC clusters.
 class MediaIndexer {
 public:
     MediaIndexer(ClipstralEngine &engine, BpeTokenizer &tokenizer, MediaStore &store);
 
-    // Parses SRT or WebVTT subtitle content into merged ~45s semantic chunks.
     static std::vector<ParsedCue> parseSubtitlesToChunks(const QString &rawText,
                                                          double targetChunkSec = 45.0,
                                                          int maxChunkChars = 480);
 
-    // Indexes a directory synchronously (safe to run on a worker thread).
     bool indexDirectory(const QString &rootDir,
                         const IndexOptions &options,
                         std::atomic<bool> &cancelFlag,
                         const std::function<void(const IndexProgress &)> &onProgress,
                         QString &errorOut);
 
-    // Recomputes 3D UMAP layout and cluster IDs for all items under rootDir
-    // using the chosen embedding space ("combined", "visual", or "transcript").
+    // Recomputes 3D UMAP layout, GMM+AIC clusters + labels, and 4D snake section paths.
     bool recomputeLayout(const QString &rootDir, const QString &embeddingMode, QString &errorOut);
 
     static bool isVideoFile(const QString &path);
@@ -64,8 +62,17 @@ public:
     static QString findWhisperExecutable();
 
 private:
+    struct ConceptEntry {
+        QString label;
+        std::vector<float> embed;
+    };
+
+    void ensureConceptBank();
+    std::pair<QString, float> bestConceptLabel(const std::vector<float> &embed) const;
+
     bool probeMedia(const QString &path, double &durationSec, int &width, int &height, bool &hasSubtitles);
     QByteArray extractThumbnail(const QString &path, double seekSec, bool isImage);
+    static QByteArray encodeRgbFrameToJpeg(const uint8_t *rgb, int width, int height);
     bool extractVideoFramesRgb(const QString &path, double durationSec, int numFrames,
                                int targetW, int targetH, std::vector<uint8_t> &outRgb, int &actualFrames);
     bool extractImageRgb(const QString &path, int targetW, int targetH, std::vector<uint8_t> &outRgb);
@@ -75,6 +82,7 @@ private:
     ClipstralEngine &m_engine;
     BpeTokenizer &m_tokenizer;
     MediaStore &m_store;
+    std::vector<ConceptEntry> m_concepts;
 };
 
 } // namespace nebula

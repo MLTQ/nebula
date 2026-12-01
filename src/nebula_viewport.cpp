@@ -11,6 +11,8 @@
 #include <QOpenGLFramebufferObjectFormat>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
+#include <QQuickOpenGLUtils>
+#include <QQuickWindow>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -40,16 +42,41 @@ QColor clusterPaletteColor(int clusterId) {
     return palette[clusterId % 10];
 }
 
+// Smooth 4D time-gradient color along a video's snake: cyan (start) -> gold (mid) -> coral (end)
+QColor snakeTimeColor(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    QColor c0("#38bdf8");
+    QColor c1("#ffd60a");
+    QColor c2("#f472b6");
+    auto lerpCol = [](const QColor &a, const QColor &b, float u) {
+        return QColor::fromRgbF(
+            a.redF() + (b.redF() - a.redF()) * u,
+            a.greenF() + (b.greenF() - a.greenF()) * u,
+            a.blueF() + (b.blueF() - a.blueF()) * u,
+            1.0f);
+    };
+    return (t < 0.5f) ? lerpCol(c0, c1, t * 2.0f) : lerpCol(c1, c2, (t - 0.5f) * 2.0f);
+}
+
+QVector3D catmullRom(const QVector3D &p0, const QVector3D &p1, const QVector3D &p2, const QVector3D &p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5f * ((2.0f * p1) +
+                   (-p0 + p2) * t +
+                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
 // ============================================================================
-// OpenGL 3.3 Core Renderer
+// OpenGL 3.3 Core Renderer (Thumbnails + 4D Snakes + GMM Cluster Envelopes)
 // ============================================================================
 
 class NebulaRenderer : public QQuickFramebufferObject::Renderer, protected QOpenGLExtraFunctions {
 public:
     NebulaRenderer() = default;
     ~NebulaRenderer() override {
-        if (m_texArray)
-            glDeleteTextures(1, &m_texArray);
+        if (m_texArray) glDeleteTextures(1, &m_texArray);
+        if (m_snakeTexArray) glDeleteTextures(1, &m_snakeTexArray);
     }
 
     QOpenGLFramebufferObject *createFramebufferObject(const QSize &size) override {
@@ -62,24 +89,36 @@ public:
     void synchronize(QQuickFramebufferObject *item) override {
         auto *vp = static_cast<NebulaViewport *>(item);
         m_nodes = vp->nodes();
+        m_snakeNodes = vp->snakeNodes();
+        m_ambientSnakes = vp->ambientSnakes();
+        m_clusterBubbles = vp->clusterBubbles();
         m_curSat = vp->curSat();
         m_curOpacity = vp->curOpacity();
         m_curScale = vp->curScale();
         m_accent = vp->accentQColor();
         m_showClusterColors = vp->showClusterColors() || vp->organizerMode();
+        m_showClusterBubbles = vp->showClusterBubbles() && m_snakeNodes.empty();
+        m_showAllSnakes = vp->showAllSnakes() && m_snakeNodes.empty();
         m_yaw = vp->cameraYaw();
         m_pitch = vp->cameraPitch();
         m_dist = vp->cameraDist();
         m_target = vp->cameraTarget();
         m_hoveredIndex = vp->hoveredIndex();
+        m_hoveredSectionIndex = vp->hoveredSectionIndex();
         m_prevHoveredIndex = vp->prevHoveredIndex();
         m_hoverAnim = vp->hoverAnim();
         m_prevHoverAnim = vp->prevHoverAnim();
+        m_snakeUnfurl = vp->snakeUnfurlAnim();
 
         if (vp->thumbnailVersion() != m_uploadedThumbVersion) {
             m_pendingThumbs = vp->pendingThumbnails();
             m_uploadedThumbVersion = vp->thumbnailVersion();
             m_thumbsDirty = true;
+        }
+        if (vp->snakeThumbVersion() != m_uploadedSnakeThumbVersion) {
+            m_pendingSnakeThumbs = vp->pendingSnakeThumbnails();
+            m_uploadedSnakeThumbVersion = vp->snakeThumbVersion();
+            m_snakeThumbsDirty = true;
         }
     }
 
@@ -90,8 +129,12 @@ public:
             return;
 
         if (m_thumbsDirty) {
-            uploadThumbnails();
+            uploadTextureArray(m_texArray, m_pendingThumbs);
             m_thumbsDirty = false;
+        }
+        if (m_snakeThumbsDirty) {
+            uploadTextureArray(m_snakeTexArray, m_pendingSnakeThumbs);
+            m_snakeThumbsDirty = false;
         }
 
         const QSize sz = framebufferObject()->size();
@@ -101,7 +144,6 @@ public:
         glClearColor(0.043f, 0.047f, 0.063f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-        // Compute camera vectors
         QVector3D eye(
             m_target.x() + m_dist * std::cos(m_pitch) * std::sin(m_yaw),
             m_target.y() + m_dist * std::sin(m_pitch),
@@ -120,18 +162,106 @@ public:
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDisable(GL_CULL_FACE);
-
-        // 1. Subtle 3D spatial reference grid on y = -1.05 plane + faint axes
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
+
+        // 1. Subtle 3D floor grid + axes
         m_lineProg.bind();
         m_lineProg.setUniformValue("uVP", vpMat);
         m_gridVao.bind();
         glDrawArrays(GL_LINES, 0, m_gridVertexCount);
         m_gridVao.release();
+
+        // 2. Dynamic lines: GMM+AIC cluster envelopes + optional ambient 4D snakes + active blown-up 4D snake spline!
+        std::vector<float> dynLines;
+        auto pushLine = [&](const QVector3D &a, const QVector3D &b, const QColor &col, float alpha) {
+            dynLines.insert(dynLines.end(), {
+                a.x(), a.y(), a.z(), float(col.redF()), float(col.greenF()), float(col.blueF()), alpha,
+                b.x(), b.y(), b.z(), float(col.redF()), float(col.greenF()), float(col.blueF()), alpha
+            });
+        };
+
+        if (m_showClusterBubbles) {
+            // Draw soft translucent 3-ring geodesic envelopes around each GMM+AIC cluster
+            constexpr int segs = 36;
+            for (const auto &cb : m_clusterBubbles) {
+                QColor c = clusterPaletteColor(cb.clusterId);
+                float r = std::clamp(cb.radius, 0.16f, 0.85f);
+                for (int s = 0; s < segs; ++s) {
+                    float a0 = float(s) / float(segs) * 6.2831853f;
+                    float a1 = float(s + 1) / float(segs) * 6.2831853f;
+                    // XZ equator ring
+                    pushLine(cb.center + QVector3D(std::cos(a0) * r, 0.0f, std::sin(a0) * r),
+                             cb.center + QVector3D(std::cos(a1) * r, 0.0f, std::sin(a1) * r), c, 0.28f);
+                    // XY meridian ring
+                    pushLine(cb.center + QVector3D(std::cos(a0) * r, std::sin(a0) * r, 0.0f),
+                             cb.center + QVector3D(std::cos(a1) * r, std::sin(a1) * r, 0.0f), c, 0.16f);
+                    // YZ meridian ring
+                    pushLine(cb.center + QVector3D(0.0f, std::sin(a0) * r, std::cos(a0) * r),
+                             cb.center + QVector3D(0.0f, std::sin(a1) * r, std::cos(a1) * r), c, 0.16f);
+                }
+            }
+        }
+
+        if (m_showAllSnakes) {
+            // Subtle time-gradient 4D snake trails for every video in the library
+            for (const auto &sp : m_ambientSnakes) {
+                int m = static_cast<int>(sp.points.size());
+                if (m < 2) continue;
+                for (int i = 0; i + 1 < m; ++i) {
+                    const QVector3D &p0 = sp.points[std::max(0, i - 1)];
+                    const QVector3D &p1 = sp.points[i];
+                    const QVector3D &p2 = sp.points[i + 1];
+                    const QVector3D &p3 = sp.points[std::min(m - 1, i + 2)];
+                    constexpr int sub = 6;
+                    QVector3D prev = p1;
+                    for (int k = 1; k <= sub; ++k) {
+                        float u = float(k) / float(sub);
+                        QVector3D cur = catmullRom(p0, p1, p2, p3, u);
+                        float tNorm = (float(i) + u) / float(m - 1);
+                        pushLine(prev, cur, snakeTimeColor(tNorm), 0.42f);
+                        prev = cur;
+                    }
+                }
+            }
+        }
+
+        if (m_snakeNodes.size() >= 2) {
+            // Bright glowing Catmull-Rom spline for the blown-up 4D snake!
+            int m = static_cast<int>(m_snakeNodes.size());
+            for (int i = 0; i + 1 < m; ++i) {
+                const QVector3D &p0 = m_snakeNodes[std::max(0, i - 1)].pos;
+                const QVector3D &p1 = m_snakeNodes[i].pos;
+                const QVector3D &p2 = m_snakeNodes[i + 1].pos;
+                const QVector3D &p3 = m_snakeNodes[std::min(m - 1, i + 2)].pos;
+                constexpr int sub = 12;
+                QVector3D prev = p1;
+                for (int k = 1; k <= sub; ++k) {
+                    float u = float(k) / float(sub);
+                    QVector3D cur = catmullRom(p0, p1, p2, p3, u);
+                    float tNorm = (float(i) + u) / float(m - 1);
+                    QColor c = snakeTimeColor(tNorm);
+                    pushLine(prev, cur, c, 0.95f);
+                    // Thickened parallel offset for visual weight on HiDPI screens
+                    pushLine(prev + up * 0.004f, cur + up * 0.004f, c, 0.55f);
+                    pushLine(prev - up * 0.004f, cur - up * 0.004f, c, 0.55f);
+                    prev = cur;
+                }
+            }
+        }
+
+        if (!dynLines.empty()) {
+            m_dynLineVao.bind();
+            m_dynLineVbo.bind();
+            m_dynLineVbo.allocate(dynLines.data(), static_cast<int>(dynLines.size() * sizeof(float)));
+            glDrawArrays(GL_LINES, 0, static_cast<int>(dynLines.size() / 7));
+            m_dynLineVbo.release();
+            m_dynLineVao.release();
+        }
         m_lineProg.release();
 
-        // 2. Depth-sorted floating thumbnail billboards (back-to-front for crisp alpha blending)
+        // 3. Library thumbnails (recede gently when a video is blown up into its 4D snake)
+        const bool snakeActive = !m_snakeNodes.empty();
         if (!m_nodes.empty() && m_texArray != 0) {
             std::vector<int> order;
             order.reserve(m_nodes.size());
@@ -140,9 +270,7 @@ public:
                     order.push_back(i);
             }
             std::sort(order.begin(), order.end(), [&](int a, int b) {
-                float da = (m_nodes[a].pos - eye).lengthSquared();
-                float db = (m_nodes[b].pos - eye).lengthSquared();
-                return da > db;
+                return (m_nodes[a].pos - eye).lengthSquared() > (m_nodes[b].pos - eye).lengthSquared();
             });
 
             m_cardProg.bind();
@@ -160,7 +288,6 @@ public:
                 float sat = forceVivid ? 1.0f : ((idx < static_cast<int>(m_curSat.size())) ? m_curSat[idx] : n.targetSaturation);
                 float alpha = forceVivid ? 1.0f : ((idx < static_cast<int>(m_curOpacity.size())) ? m_curOpacity[idx] : n.targetOpacity);
 
-                // Base billboard half-height scales smoothly with library size so thumbnails float airily in 3D space
                 float densityScale = (m_nodes.size() > 80) ? 0.068f : (m_nodes.size() > 25 ? 0.085f : 0.105f);
                 float h = densityScale * baseScale * extraScale;
                 float w = h * n.aspect;
@@ -170,20 +297,14 @@ public:
                 float glow = 0.0f;
 
                 if (n.isSelected) {
-                    border = m_accent;
-                    borderWidth = 0.055f;
-                    glow = 0.45f;
+                    border = m_accent; borderWidth = 0.055f; glow = 0.45f;
                 } else if (isHovered) {
-                    border = m_accent;
-                    borderWidth = 0.045f;
-                    glow = 0.65f;
+                    border = m_accent; borderWidth = 0.045f; glow = 0.65f;
                 } else if (n.isMatch) {
-                    border = m_accent;
-                    borderWidth = 0.040f;
-                    glow = 0.35f;
+                    border = m_accent; borderWidth = 0.040f; glow = 0.35f;
                 } else if (m_showClusterColors && n.clusterId >= 0) {
                     border = clusterPaletteColor(n.clusterId);
-                    borderWidth = 0.032f;
+                    borderWidth = 0.030f;
                 }
 
                 m_cardProg.setUniformValue("uCenter", n.pos);
@@ -197,29 +318,85 @@ public:
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             };
 
-            glDepthMask(GL_TRUE);
+            glDepthMask(snakeActive ? GL_FALSE : GL_TRUE);
             for (int idx : order) {
                 float extra = 1.0f;
-                if (idx == m_prevHoveredIndex && m_prevHoverAnim > 0.01f)
+                if (!snakeActive && idx == m_prevHoveredIndex && m_prevHoverAnim > 0.01f)
                     extra = 1.0f + 1.75f * m_prevHoverAnim;
                 drawNode(idx, extra, false, false);
             }
 
-            // Draw hovered card last with depth test disabled so its enlarged preview always pops cleanly on top!
-            if (m_hoveredIndex >= 0 && m_hoveredIndex < static_cast<int>(m_nodes.size())) {
+            if (!snakeActive && m_hoveredIndex >= 0 && m_hoveredIndex < static_cast<int>(m_nodes.size())) {
                 glDisable(GL_DEPTH_TEST);
-                float hoverExtra = 1.0f + 1.85f * m_hoverAnim;
-                drawNode(m_hoveredIndex, hoverExtra, true, true);
+                drawNode(m_hoveredIndex, 1.0f + 1.85f * m_hoverAnim, true, true);
                 glEnable(GL_DEPTH_TEST);
             }
 
             m_quadVao.release();
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+            m_cardProg.release();
+        }
+
+        // 4. Active blown-up 4D Snake frame-section thumbnails!
+        if (snakeActive && m_snakeTexArray != 0) {
+            std::vector<int> sOrder;
+            sOrder.reserve(m_snakeNodes.size());
+            for (int i = 0; i < static_cast<int>(m_snakeNodes.size()); ++i) {
+                if (i != m_hoveredSectionIndex)
+                    sOrder.push_back(i);
+            }
+            std::sort(sOrder.begin(), sOrder.end(), [&](int a, int b) {
+                return (m_snakeNodes[a].pos - eye).lengthSquared() > (m_snakeNodes[b].pos - eye).lengthSquared();
+            });
+
+            m_cardProg.bind();
+            m_cardProg.setUniformValue("uVP", vpMat);
+            m_cardProg.setUniformValue("uCamRight", right);
+            m_cardProg.setUniformValue("uCamUp", up);
+            m_cardProg.setUniformValue("uTexArray", 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, m_snakeTexArray);
+            m_quadVao.bind();
+
+            auto drawSection = [&](int sIdx, float extraScale, bool isHovered) {
+                const auto &sn = m_snakeNodes[sIdx];
+                float h = 0.095f * extraScale * (0.45f + 0.55f * m_snakeUnfurl);
+                float w = h * sn.aspect;
+                QColor border = isHovered ? m_accent : snakeTimeColor(sn.timeNorm);
+
+                m_cardProg.setUniformValue("uCenter", sn.pos);
+                m_cardProg.setUniformValue("uHalfSize", QVector2D(w, h));
+                m_cardProg.setUniformValue("uLayer", float(std::max(sn.texLayer, 0)));
+                m_cardProg.setUniformValue("uSaturation", 1.0f);
+                m_cardProg.setUniformValue("uOpacity", 1.0f);
+                m_cardProg.setUniformValue("uBorderColor", QVector4D(border.redF(), border.greenF(), border.blueF(), 1.0f));
+                m_cardProg.setUniformValue("uBorderWidth", isHovered ? 0.052f : 0.042f);
+                m_cardProg.setUniformValue("uGlow", isHovered ? 0.70f : 0.35f);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            };
+
+            glDepthMask(GL_TRUE);
+            for (int sIdx : sOrder)
+                drawSection(sIdx, 1.0f, false);
+
+            if (m_hoveredSectionIndex >= 0 && m_hoveredSectionIndex < static_cast<int>(m_snakeNodes.size())) {
+                glDisable(GL_DEPTH_TEST);
+                drawSection(m_hoveredSectionIndex, 1.0f + 1.65f * m_hoverAnim, true);
+                glEnable(GL_DEPTH_TEST);
+            }
+
+            m_quadVao.release();
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
             m_cardProg.release();
         }
 
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
+        QQuickOpenGLUtils::resetOpenGLState();
     }
 
 private:
@@ -299,11 +476,8 @@ private:
                 float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
                 vec3 grey = vec3(luma * 0.72);
                 vec3 col = mix(grey, rgb, clamp(uSaturation, 0.0, 1.0));
-
-                // Subtle bottom vignette for visual polish
                 col *= mix(0.88, 1.0, smoothstep(0.0, 0.25, 1.0 - vUv.y));
 
-                // Anti-aliased crisp border + subtle match/hover rim glow
                 float aa = max(fwidth(d), 0.008);
                 float outerAlpha = 1.0 - smoothstep(-aa, aa, d);
                 float borderMask = smoothstep(-uBorderWidth - aa, -uBorderWidth + aa, d);
@@ -320,7 +494,6 @@ private:
             return;
         }
 
-        // Build unit billboard quad
         const float quadVerts[] = {
             -1.0f, -1.0f, 0.0f, 1.0f,
              1.0f, -1.0f, 1.0f, 1.0f,
@@ -338,7 +511,6 @@ private:
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
         m_quadVao.release();
 
-        // Build subtle floor reference grid + origin triad
         std::vector<float> gridVerts;
         auto addLine = [&](float x1, float y1, float z1, float x2, float y2, float z2,
                            float r, float g, float b, float a) {
@@ -354,7 +526,6 @@ private:
             addLine(-extent, yFloor, p, extent, yFloor, p, 0.55f, 0.62f, 0.78f, a);
             addLine(p, yFloor, -extent, p, yFloor, extent, 0.55f, 0.62f, 0.78f, a);
         }
-        // Subtle vertical center axis
         addLine(0.0f, -1.08f, 0.0f, 0.0f, 1.08f, 0.0f, 0.55f, 0.62f, 0.78f, 0.08f);
         m_gridVertexCount = static_cast<int>(gridVerts.size() / 7);
 
@@ -369,17 +540,31 @@ private:
         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 7 * sizeof(float), reinterpret_cast<void *>(3 * sizeof(float)));
         m_gridVao.release();
 
+        // Dynamic line VAO/VBO for 4D snake splines + GMM cluster envelopes
+        m_dynLineVao.create();
+        m_dynLineVao.bind();
+        m_dynLineVbo.create();
+        m_dynLineVbo.setUsagePattern(QOpenGLBuffer::DynamicDraw);
+        m_dynLineVbo.bind();
+        m_dynLineVbo.allocate(1024);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 7 * sizeof(float), reinterpret_cast<void *>(3 * sizeof(float)));
+        m_dynLineVbo.release();
+        m_dynLineVao.release();
+
         m_glReady = true;
     }
 
-    void uploadThumbnails() {
-        if (m_texArray) {
-            glDeleteTextures(1, &m_texArray);
-            m_texArray = 0;
+    void uploadTextureArray(GLuint &texId, std::vector<QImage> &imgs) {
+        if (texId) {
+            glDeleteTextures(1, &texId);
+            texId = 0;
         }
-        int layers = std::max(1, static_cast<int>(m_pendingThumbs.size()));
-        glGenTextures(1, &m_texArray);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, m_texArray);
+        int layers = std::max(1, static_cast<int>(imgs.size()));
+        glGenTextures(1, &texId);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, texId);
         glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, kThumbW, kThumbH, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -390,38 +575,46 @@ private:
         fallback.fill(QColor(30, 34, 44));
 
         for (int i = 0; i < layers; ++i) {
-            QImage img = (i < static_cast<int>(m_pendingThumbs.size()) && !m_pendingThumbs[i].isNull())
-                ? m_pendingThumbs[i].scaled(kThumbW, kThumbH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                                    .convertToFormat(QImage::Format_RGBA8888)
+            QImage img = (i < static_cast<int>(imgs.size()) && !imgs[i].isNull())
+                ? imgs[i].scaled(kThumbW, kThumbH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                         .convertToFormat(QImage::Format_RGBA8888)
                 : fallback;
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, kThumbW, kThumbH, 1, GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
         }
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-        m_pendingThumbs.clear();
+        imgs.clear();
     }
 
     bool m_initialized = false;
     bool m_glReady = false;
     QOpenGLShaderProgram m_lineProg;
     QOpenGLShaderProgram m_cardProg;
-    QOpenGLVertexArrayObject m_quadVao, m_gridVao;
-    QOpenGLBuffer m_quadVbo, m_gridVbo;
+    QOpenGLVertexArrayObject m_quadVao, m_gridVao, m_dynLineVao;
+    QOpenGLBuffer m_quadVbo, m_gridVbo, m_dynLineVbo;
     GLuint m_texArray = 0;
+    GLuint m_snakeTexArray = 0;
     int m_gridVertexCount = 0;
 
     std::vector<ViewportNode> m_nodes;
+    std::vector<SnakeSectionNode> m_snakeNodes;
+    std::vector<AmbientSnakePath> m_ambientSnakes;
+    std::vector<ClusterBubble> m_clusterBubbles;
     std::vector<float> m_curSat, m_curOpacity, m_curScale;
-    std::vector<QImage> m_pendingThumbs;
+    std::vector<QImage> m_pendingThumbs, m_pendingSnakeThumbs;
     uint64_t m_uploadedThumbVersion = 0;
+    uint64_t m_uploadedSnakeThumbVersion = 0;
     bool m_thumbsDirty = false;
+    bool m_snakeThumbsDirty = false;
 
     QColor m_accent = QColor("#FFD60A");
-    bool m_showClusterColors = false;
+    bool m_showClusterColors = true;
+    bool m_showClusterBubbles = true;
+    bool m_showAllSnakes = false;
     float m_yaw = 0.55f, m_pitch = 0.34f, m_dist = 2.85f;
     QVector3D m_target;
-    int m_hoveredIndex = -1, m_prevHoveredIndex = -1;
-    float m_hoverAnim = 0.0f, m_prevHoverAnim = 0.0f;
+    int m_hoveredIndex = -1, m_hoveredSectionIndex = -1, m_prevHoveredIndex = -1;
+    float m_hoverAnim = 0.0f, m_prevHoverAnim = 0.0f, m_snakeUnfurl = 1.0f;
 };
 
 } // namespace
@@ -435,7 +628,7 @@ NebulaViewport::NebulaViewport(QQuickItem *parent) : QQuickFramebufferObject(par
     setAcceptHoverEvents(true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton | Qt::MiddleButton);
 
-    m_animTimer.setInterval(16); // ~60 FPS smooth animations only while active
+    m_animTimer.setInterval(16);
     connect(&m_animTimer, &QTimer::timeout, this, &NebulaViewport::tickAnimation);
 }
 
@@ -453,7 +646,11 @@ void NebulaViewport::setBackend(Backend *b) {
         connect(m_backend, &Backend::libraryChanged, this, &NebulaViewport::syncFromBackend);
         connect(m_backend, &Backend::searchResultsChanged, this, &NebulaViewport::syncHighlightsFromBackend);
         connect(m_backend, &Backend::selectionChanged, this, &NebulaViewport::syncHighlightsFromBackend);
+        connect(m_backend, &Backend::snakeChanged, this, &NebulaViewport::syncSnakeFromBackend);
+        connect(m_backend, &Backend::clustersChanged, this, &NebulaViewport::syncClustersFromBackend);
         syncFromBackend();
+        syncClustersFromBackend();
+        syncSnakeFromBackend();
     }
     emit backendChanged();
 }
@@ -490,6 +687,28 @@ void NebulaViewport::setShowClusterColors(bool v) {
     }
 }
 
+void NebulaViewport::setShowClusterBubbles(bool v) {
+    if (m_showClusterBubbles != v) {
+        m_showClusterBubbles = v;
+        emit showClusterBubblesChanged();
+        updateClusterBadges();
+        update();
+    }
+}
+
+void NebulaViewport::setShowAllSnakes(bool v) {
+    if (m_showAllSnakes != v) {
+        m_showAllSnakes = v;
+        emit showAllSnakesChanged();
+        update();
+    }
+}
+
+void NebulaViewport::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
+    QQuickFramebufferObject::geometryChange(newGeometry, oldGeometry);
+    updateClusterBadges();
+}
+
 void NebulaViewport::resetCamera() {
     m_targetYaw = 0.55f;
     m_targetPitch = 0.34f;
@@ -516,6 +735,20 @@ void NebulaViewport::focusMatches() {
     }
 }
 
+void NebulaViewport::focusSnake() {
+    if (m_snakeNodes.empty())
+        return;
+    QVector3D sum(0, 0, 0);
+    for (const auto &sn : m_snakeNodes)
+        sum += sn.pos;
+    m_targetFocus = sum / float(m_snakeNodes.size());
+    float maxR = 0.35f;
+    for (const auto &sn : m_snakeNodes)
+        maxR = std::max(maxR, (sn.pos - m_targetFocus).length());
+    m_targetDist = std::clamp(maxR * 3.1f + 0.7f, 1.35f, 3.2f);
+    startAnim();
+}
+
 void NebulaViewport::zoomStep(qreal delta) {
     m_targetDist = std::clamp(m_targetDist * float(std::exp(-delta * 0.15)), 0.55f, 8.0f);
     startAnim();
@@ -538,6 +771,8 @@ void NebulaViewport::syncFromBackend() {
     m_curSat.resize(n, 1.0f);
     m_curOpacity.resize(n, 0.96f);
     m_curScale.resize(n, 1.0f);
+    m_ambientSnakes.clear();
+    m_ambientSnakes.reserve(n);
 
     for (int i = 0; i < n; ++i) {
         const auto &it = items[i];
@@ -554,13 +789,87 @@ void NebulaViewport::syncFromBackend() {
         if (!it.thumbnailJpg.isEmpty())
             img.loadFromData(it.thumbnailJpg);
         m_thumbnails[i] = img;
+
+        if (it.sections.size() >= 2) {
+            AmbientSnakePath path;
+            path.clusterId = it.clusterId;
+            path.points.reserve(it.sections.size());
+            for (const auto &sec : it.sections)
+                path.points.emplace_back(sec.posX, sec.posY, sec.posZ);
+            m_ambientSnakes.push_back(std::move(path));
+        }
     }
 
     ++m_thumbVersion;
     m_hoveredIndex = -1;
+    m_hoveredSectionIndex = -1;
     m_prevHoveredIndex = -1;
+    syncClustersFromBackend();
     syncHighlightsFromBackend();
     update();
+}
+
+void NebulaViewport::syncClustersFromBackend() {
+    if (!m_backend)
+        return;
+    const auto &cls = m_backend->clusters();
+    m_clusterBubbles.clear();
+    m_clusterBubbles.reserve(cls.size());
+    for (const auto &c : cls) {
+        ClusterBubble cb;
+        cb.clusterId = c.clusterId;
+        cb.label = c.label;
+        cb.memberCount = c.memberCount;
+        cb.center = QVector3D(c.centerX, c.centerY, c.centerZ);
+        cb.radius = c.radius;
+        m_clusterBubbles.push_back(std::move(cb));
+    }
+    updateClusterBadges();
+    update();
+}
+
+void NebulaViewport::syncSnakeFromBackend() {
+    if (!m_backend)
+        return;
+
+    int idx = m_backend->inspectedIndex();
+    m_snakeNodes.clear();
+    m_snakeThumbnails.clear();
+    m_hoveredSectionIndex = -1;
+
+    if (idx >= 0 && idx < static_cast<int>(m_backend->items().size())) {
+        const auto &it = m_backend->items()[idx];
+        const float aspect = (it.width > 0 && it.height > 0)
+            ? std::clamp(float(it.width) / float(it.height), 0.6f, 2.1f)
+            : (16.0f / 9.0f);
+        m_snakeOrigin = QVector3D(it.posX, it.posY, it.posZ);
+        const int sCount = static_cast<int>(it.sections.size());
+        m_snakeNodes.resize(sCount);
+        m_snakeThumbnails.resize(sCount);
+        for (int s = 0; s < sCount; ++s) {
+            const auto &sec = it.sections[s];
+            auto &sn = m_snakeNodes[s];
+            sn.sectionIndex = sec.sectionIndex;
+            sn.pos = QVector3D(sec.posX, sec.posY, sec.posZ);
+            sn.aspect = aspect;
+            sn.timeNorm = (sCount > 1) ? float(s) / float(sCount - 1) : 0.0f;
+            sn.texLayer = s;
+
+            QImage img;
+            if (!sec.thumbnailJpg.isEmpty())
+                img.loadFromData(sec.thumbnailJpg);
+            m_snakeThumbnails[s] = img;
+        }
+        m_snakeUnfurl = 0.05f;
+        ++m_snakeThumbVersion;
+        focusSnake();
+    } else {
+        m_snakeUnfurl = 1.0f;
+    }
+
+    syncHighlightsFromBackend();
+    updateClusterBadges();
+    startAnim();
 }
 
 void NebulaViewport::syncHighlightsFromBackend() {
@@ -570,6 +879,7 @@ void NebulaViewport::syncHighlightsFromBackend() {
     const auto &matches = m_backend->matchFlags();
     const auto &selected = m_backend->selectedIds();
     const bool hasQuery = !m_backend->searchQuery().trimmed().isEmpty();
+    const bool snakeActive = !m_snakeNodes.empty();
 
     for (size_t i = 0; i < m_nodes.size(); ++i) {
         auto &n = m_nodes[i];
@@ -577,13 +887,17 @@ void NebulaViewport::syncHighlightsFromBackend() {
         n.isMatch = hasQuery && (i < matches.size()) && matches[i];
         n.isSelected = selected.contains(n.mediaId);
 
-        if (hasQuery) {
+        if (snakeActive) {
+            // Gently recede surrounding library thumbnails so the blown-up 4D snake pops clearly!
+            n.targetSaturation = 0.18f;
+            n.targetOpacity = 0.14f;
+            n.targetScale = 0.72f;
+        } else if (hasQuery) {
             if (n.isMatch) {
                 n.targetSaturation = 1.0f;
                 n.targetOpacity = 1.0f;
                 n.targetScale = 1.24f;
             } else {
-                // Grey out and dim non-relevant episodes while keeping relevant matches vivid!
                 n.targetSaturation = 0.0f;
                 n.targetOpacity = 0.24f;
                 n.targetScale = 0.78f;
@@ -615,6 +929,9 @@ void NebulaViewport::tickAnimation() {
         }
     };
 
+    float oldYaw = m_yaw, oldPitch = m_pitch, oldDist = m_dist;
+    QVector3D oldTarget = m_target;
+
     smooth(m_yaw, m_targetYaw, 0.22f);
     smooth(m_pitch, m_targetPitch, 0.22f);
     smooth(m_dist, m_targetDist, 0.22f);
@@ -624,15 +941,23 @@ void NebulaViewport::tickAnimation() {
     smooth(tz, m_targetFocus.z(), 0.20f);
     m_target = QVector3D(tx, ty, tz);
 
-    smooth(m_hoverAnim, m_hoveredIndex >= 0 ? 1.0f : 0.0f, 0.28f);
+    bool anyHover = (m_hoveredIndex >= 0 || m_hoveredSectionIndex >= 0);
+    smooth(m_hoverAnim, anyHover ? 1.0f : 0.0f, 0.28f);
     smooth(m_prevHoverAnim, 0.0f, 0.25f);
     if (m_prevHoverAnim <= 0.002f)
         m_prevHoveredIndex = -1;
+    if (!m_snakeNodes.empty())
+        smooth(m_snakeUnfurl, 1.0f, 0.22f);
 
     for (size_t i = 0; i < m_nodes.size(); ++i) {
         smooth(m_curSat[i], m_nodes[i].targetSaturation, 0.20f);
         smooth(m_curOpacity[i], m_nodes[i].targetOpacity, 0.20f);
         smooth(m_curScale[i], m_nodes[i].targetScale, 0.20f);
+    }
+
+    if (std::fabs(m_yaw - oldYaw) > 1e-4f || std::fabs(m_pitch - oldPitch) > 1e-4f ||
+        std::fabs(m_dist - oldDist) > 1e-4f || (m_target - oldTarget).lengthSquared() > 1e-7f) {
+        updateClusterBadges();
     }
 
     update();
@@ -656,6 +981,87 @@ QMatrix4x4 NebulaViewport::buildViewProjMatrix() const {
     return proj * view;
 }
 
+void NebulaViewport::updateClusterBadges() {
+    QVariantList badges;
+    if (m_showClusterBubbles && m_snakeNodes.empty() && width() > 10.0 && height() > 10.0) {
+        const QMatrix4x4 vp = buildViewProjMatrix();
+        for (const auto &cb : m_clusterBubbles) {
+            QVector3D topAnchor = cb.center + QVector3D(0.0f, std::min(cb.radius, 0.48f) + 0.06f, 0.0f);
+            QVector4D clip = vp * QVector4D(topAnchor, 1.0f);
+            if (clip.w() <= 0.05f)
+                continue;
+            QVector3D ndc = clip.toVector3DAffine();
+            if (ndc.z() < -1.0f || ndc.z() > 1.0f)
+                continue;
+            double sx = (ndc.x() * 0.5 + 0.5) * width();
+            double sy = (1.0 - (ndc.y() * 0.5 + 0.5)) * height();
+            if (sx < 40 || sx > width() - 40 || sy < 76 || sy > height() - 60)
+                continue;
+            QVariantMap m;
+            m["clusterId"] = cb.clusterId;
+            m["label"] = cb.label;
+            m["memberCount"] = cb.memberCount;
+            m["color"] = clusterPaletteColor(cb.clusterId).name();
+            m["x"] = sx;
+            m["y"] = sy;
+            badges.append(m);
+        }
+    }
+    m_clusterBadges = badges;
+    emit clusterBadgesChanged();
+}
+
+int NebulaViewport::pickSnakeSectionAt(const QPointF &pos, QPointF *outScreenCenter) const {
+    if (m_snakeNodes.empty() || width() <= 1.0 || height() <= 1.0)
+        return -1;
+
+    const QMatrix4x4 vp = buildViewProjMatrix();
+    const QVector3D eye = cameraEye();
+    const QVector3D forward = (m_target - eye).normalized();
+    const QVector3D right = QVector3D::crossProduct(forward, QVector3D(0.0f, 1.0f, 0.0f)).normalized();
+    const QVector3D up = QVector3D::crossProduct(right, forward).normalized();
+
+    auto project = [&](const QVector3D &p, float &outZ) -> QPointF {
+        QVector4D clip = vp * QVector4D(p, 1.0f);
+        if (clip.w() <= 0.01f) { outZ = -1.0f; return QPointF(-9999, -9999); }
+        QVector3D ndc = clip.toVector3DAffine();
+        outZ = ndc.z();
+        return QPointF((ndc.x() * 0.5 + 0.5) * width(), (1.0 - (ndc.y() * 0.5 + 0.5)) * height());
+    };
+
+    int bestIdx = -1;
+    float bestDepth = 1e9f;
+    QPointF bestScreen;
+
+    for (int i = 0; i < static_cast<int>(m_snakeNodes.size()); ++i) {
+        const auto &sn = m_snakeNodes[i];
+        float z = 0.0f;
+        QPointF center = project(sn.pos, z);
+        if (z < -1.0f || z > 1.0f) continue;
+
+        float extra = (i == m_hoveredSectionIndex) ? (1.0f + 1.65f * m_hoverAnim) : 1.0f;
+        float h = 0.095f * extra;
+        float w = h * sn.aspect;
+        float dummyZ = 0.0f;
+        QPointF pR = project(sn.pos + right * w, dummyZ);
+        QPointF pU = project(sn.pos + up * h, dummyZ);
+        double halfW = std::max(16.0, std::fabs(pR.x() - center.x()) + 5.0);
+        double halfH = std::max(12.0, std::fabs(pU.y() - center.y()) + 5.0);
+
+        if (std::fabs(pos.x() - center.x()) <= halfW && std::fabs(pos.y() - center.y()) <= halfH) {
+            float effZ = (i == m_hoveredSectionIndex) ? (z - 0.05f) : z;
+            if (effZ < bestDepth) {
+                bestDepth = effZ;
+                bestIdx = i;
+                bestScreen = center;
+            }
+        }
+    }
+    if (outScreenCenter && bestIdx >= 0)
+        *outScreenCenter = bestScreen;
+    return bestIdx;
+}
+
 int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) const {
     if (m_nodes.empty() || width() <= 1.0 || height() <= 1.0)
         return -1;
@@ -673,10 +1079,7 @@ int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) con
 
     auto project = [&](const QVector3D &p, float &outZ) -> QPointF {
         QVector4D clip = vp * QVector4D(p, 1.0f);
-        if (clip.w() <= 0.01f) {
-            outZ = -1.0f;
-            return QPointF(-9999, -9999);
-        }
+        if (clip.w() <= 0.01f) { outZ = -1.0f; return QPointF(-9999, -9999); }
         QVector3D ndc = clip.toVector3DAffine();
         outZ = ndc.z();
         return QPointF((ndc.x() * 0.5 + 0.5) * width(), (1.0 - (ndc.y() * 0.5 + 0.5)) * height());
@@ -686,8 +1089,7 @@ int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) con
         const auto &n = m_nodes[i];
         float z = 0.0f;
         QPointF center = project(n.pos, z);
-        if (z < -1.0f || z > 1.0f)
-            continue;
+        if (z < -1.0f || z > 1.0f) continue;
 
         float sc = (i < static_cast<int>(m_curScale.size())) ? m_curScale[i] : n.targetScale;
         if (i == m_hoveredIndex)
@@ -702,7 +1104,6 @@ int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) con
         double halfH = std::max(10.0, std::fabs(pUp.y() - center.y()) + 4.0);
 
         if (std::fabs(pos.x() - center.x()) <= halfW && std::fabs(pos.y() - center.y()) <= halfH) {
-            // Favor already-hovered item slightly to eliminate edge jitter while enlarging
             float effZ = (i == m_hoveredIndex) ? (z - 0.05f) : z;
             if (effZ < bestDepth) {
                 bestDepth = effZ;
@@ -727,8 +1128,7 @@ void NebulaViewport::selectNodesInRect(const QRectF &rect, bool additive) {
 
     for (const auto &n : m_nodes) {
         QVector4D clip = vp * QVector4D(n.pos, 1.0f);
-        if (clip.w() <= 0.01f)
-            continue;
+        if (clip.w() <= 0.01f) continue;
         QVector3D ndc = clip.toVector3DAffine();
         QPointF pt((ndc.x() * 0.5 + 0.5) * width(), (1.0 - (ndc.y() * 0.5 + 0.5)) * height());
         if (rect.contains(pt) && !ids.contains(n.mediaId))
@@ -740,6 +1140,26 @@ void NebulaViewport::selectNodesInRect(const QRectF &rect, bool additive) {
 void NebulaViewport::hoverMoveEvent(QHoverEvent *event) {
     QPointF pos = event->position();
     QPointF screenCenter;
+
+    if (!m_snakeNodes.empty()) {
+        int sIdx = pickSnakeSectionAt(pos, &screenCenter);
+        if (sIdx != m_hoveredSectionIndex) {
+            m_hoveredSectionIndex = sIdx;
+            m_hoveredIndex = -1;
+            m_hoverAnim = 0.0f;
+            m_hoverScreenPos = sIdx >= 0 ? screenCenter : pos;
+            setCursor(QCursor(sIdx >= 0 ? Qt::PointingHandCursor : Qt::OpenHandCursor));
+            if (m_backend)
+                m_backend->setHoveredSectionIndex(sIdx);
+            emit hoveredChanged();
+            startAnim();
+        } else if (sIdx >= 0 && (screenCenter - m_hoverScreenPos).manhattanLength() > 2.0) {
+            m_hoverScreenPos = screenCenter;
+            emit hoveredChanged();
+        }
+        return;
+    }
+
     int idx = pickNodeAt(pos, &screenCenter);
     if (idx != m_hoveredIndex) {
         if (m_hoveredIndex >= 0) {
@@ -747,6 +1167,7 @@ void NebulaViewport::hoverMoveEvent(QHoverEvent *event) {
             m_prevHoverAnim = m_hoverAnim;
         }
         m_hoveredIndex = idx;
+        m_hoveredSectionIndex = -1;
         m_hoverAnim = 0.0f;
         m_hoverScreenPos = idx >= 0 ? screenCenter : pos;
         setCursor(QCursor(idx >= 0 ? Qt::PointingHandCursor : Qt::OpenHandCursor));
@@ -761,13 +1182,16 @@ void NebulaViewport::hoverMoveEvent(QHoverEvent *event) {
 }
 
 void NebulaViewport::hoverLeaveEvent(QHoverEvent *) {
-    if (m_hoveredIndex >= 0) {
+    if (m_hoveredIndex >= 0 || m_hoveredSectionIndex >= 0) {
         m_prevHoveredIndex = m_hoveredIndex;
         m_prevHoverAnim = m_hoverAnim;
         m_hoveredIndex = -1;
+        m_hoveredSectionIndex = -1;
         m_hoverAnim = 0.0f;
-        if (m_backend)
+        if (m_backend) {
             m_backend->setHoveredIndex(-1);
+            m_backend->setHoveredSectionIndex(-1);
+        }
         emit hoveredChanged();
         startAnim();
     }
@@ -779,7 +1203,7 @@ void NebulaViewport::mousePressEvent(QMouseEvent *event) {
     m_dragButton = event->button();
     m_dragged = false;
 
-    bool startBox = (event->button() == Qt::LeftButton) &&
+    bool startBox = (event->button() == Qt::LeftButton) && m_snakeNodes.empty() &&
                     ((m_organizerMode && m_boxSelectMode) ||
                      (m_organizerMode && (event->modifiers() & Qt::ShiftModifier)));
     if (startBox) {
@@ -833,6 +1257,20 @@ void NebulaViewport::mouseReleaseEvent(QMouseEvent *event) {
     }
 
     if (!m_dragged && event->button() == Qt::LeftButton) {
+        if (!m_snakeNodes.empty()) {
+            int sIdx = pickSnakeSectionAt(event->position());
+            if (sIdx >= 0 && m_backend) {
+                // Clicking any frame-section along the 4D snake jumps straight to that timestamp in video player!
+                m_backend->openSnakeSection(sIdx);
+            } else if (m_backend) {
+                // Clicking empty space collapses the 4D snake back to the full nebula
+                m_backend->closeSnakeInspection();
+                resetCamera();
+            }
+            m_dragButton = Qt::NoButton;
+            return;
+        }
+
         int idx = pickNodeAt(event->position());
         if (idx >= 0) {
             emit nodeClicked(idx);
@@ -840,7 +1278,8 @@ void NebulaViewport::mouseReleaseEvent(QMouseEvent *event) {
                 if (m_organizerMode)
                     m_backend->toggleSelection(idx);
                 else
-                    m_backend->openMedia(idx);
+                    // Single-click in Explorer mode blows the video up into its 4D Snake!
+                    m_backend->inspectVideoSnake(idx);
             }
         }
     }
@@ -850,6 +1289,16 @@ void NebulaViewport::mouseReleaseEvent(QMouseEvent *event) {
 void NebulaViewport::mouseDoubleClickEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton)
         return;
+    if (!m_snakeNodes.empty()) {
+        int sIdx = pickSnakeSectionAt(event->position());
+        if (sIdx >= 0 && m_backend)
+            m_backend->openSnakeSection(sIdx);
+        else {
+            if (m_backend) m_backend->closeSnakeInspection();
+            resetCamera();
+        }
+        return;
+    }
     int idx = pickNodeAt(event->position());
     if (idx >= 0) {
         emit nodeDoubleClicked(idx);

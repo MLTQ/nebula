@@ -8,7 +8,7 @@ ApplicationWindow {
     id: win
     width: 1280
     height: 820
-    minimumWidth: 820
+    minimumWidth: 840
     minimumHeight: 540
     visible: true
     title: qsTr("Nebula")
@@ -22,7 +22,7 @@ ApplicationWindow {
     property bool helpVisible: false
     property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus
 
-    // Keyboard-first shortcuts (guarded so typing inside text fields works naturally)
+    // Keyboard-first shortcuts
     Shortcut {
         sequence: "/"
         context: Qt.ApplicationShortcut
@@ -38,6 +38,11 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible) {
                 win.helpVisible = false
+            } else if (backend.activeClusterId >= 0) {
+                backend.closeClusterFolder()
+            } else if (backend.inspectedIndex >= 0) {
+                backend.closeSnakeInspection()
+                viewport.resetCamera()
             } else if (searchField.activeFocus) {
                 searchField.focus = false
                 if (backend.searchQuery.length > 0)
@@ -54,6 +59,18 @@ ApplicationWindow {
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused
         onActivated: win.organizerMode = !win.organizerMode
+    }
+    Shortcut {
+        sequence: "S"
+        context: Qt.ApplicationShortcut
+        enabled: !win.textInputFocused
+        onActivated: viewport.showAllSnakes = !viewport.showAllSnakes
+    }
+    Shortcut {
+        sequence: "C"
+        context: Qt.ApplicationShortcut
+        enabled: !win.textInputFocused
+        onActivated: viewport.showClusterBubbles = !viewport.showClusterBubbles
     }
     Shortcut {
         sequence: "O"
@@ -78,8 +95,12 @@ ApplicationWindow {
         context: Qt.ApplicationShortcut
         enabled: !win.textInputFocused
         onActivated: {
-            if (viewport.hoveredIndex >= 0)
+            if (viewport.hoveredSectionIndex >= 0)
+                backend.openSnakeSection(viewport.hoveredSectionIndex)
+            else if (viewport.hoveredIndex >= 0)
                 backend.openMedia(viewport.hoveredIndex)
+            else if (backend.inspectedIndex >= 0)
+                backend.openMedia(backend.inspectedIndex)
             else
                 viewport.focusMatches()
         }
@@ -115,7 +136,7 @@ ApplicationWindow {
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
-        // Full-bleed OpenGL 3D UMAP Thumbnail Nebula
+        // Full-bleed OpenGL 3D UMAP Thumbnail Nebula + 4D Snakes + GMM Cluster Envelopes
         NebulaViewport {
             id: viewport
             anchors.fill: parent
@@ -123,7 +144,55 @@ ApplicationWindow {
             accentColor: theme.accent
             organizerMode: win.organizerMode
             boxSelectMode: organizerPanel.boxSelectActive
-            showClusterColors: win.organizerMode
+            showClusterColors: true
+        }
+
+        // Clickable 3D-Projected GMM+AIC Cluster Folder Pills floating right over each cluster!
+        Repeater {
+            model: (backend.activeClusterId < 0 && backend.inspectedIndex < 0 && backend.searchQuery.length === 0)
+                   ? viewport.clusterBadges : []
+
+            Rectangle {
+                id: badgePill
+                x: Math.max(14, Math.min((win.organizerMode ? organizerPanel.x : root.width) - width - 14, modelData.x - width * 0.5))
+                y: Math.max(76, Math.min(root.height - 108, modelData.y - height * 0.5))
+                height: 26
+                width: badgeRow.implicitWidth + 18
+                radius: Math.min(13, Math.max(4, theme.radius))
+                color: badgeHover.hovered ? Qt.rgba(0.11, 0.125, 0.165, 0.96) : Qt.rgba(0.068, 0.076, 0.102, 0.86)
+                border.color: badgeHover.hovered ? theme.accent : Qt.alpha(modelData.color, 0.72)
+                border.width: 1
+                z: 10
+
+                HoverHandler { id: badgeHover }
+
+                Row {
+                    id: badgeRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Rectangle {
+                        width: 8
+                        height: 8
+                        radius: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: modelData.color
+                    }
+                    Text {
+                        text: modelData.label + " (" + modelData.memberCount + ")"
+                        color: "#f1f5f9"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.openClusterFolder(modelData.clusterId)
+                }
+            }
         }
 
         // Translucent 3D box-selection overlay (Organizer mode)
@@ -143,7 +212,7 @@ ApplicationWindow {
         Rectangle {
             visible: backend.itemCount === 0 && !backend.indexing
             anchors.centerIn: parent
-            width: Math.min(460, parent.width - 48)
+            width: Math.min(480, parent.width - 48)
             implicitHeight: emptyCol.implicitHeight + 48
             radius: theme.radius
             color: Qt.rgba(0.08, 0.09, 0.12, 0.92)
@@ -167,15 +236,28 @@ ApplicationWindow {
                     wrapMode: Text.WordWrap
                     color: "#9aa4b8"
                     font.pixelSize: 13
-                    text: qsTr("Embed your videos and podcasts locally on CUDA with Clipstral 1.24B, fly through them in 3D UMAP space, search spoken or visual concepts, and organize files on disk with full undo.")
+                    text: qsTr("Embed videos & podcasts on CUDA with Clipstral 1.24B + Whisper transcripts, blow up any video into its 4D trajectory snake, browse GMM+AIC cluster folders, and organize files on disk with full undo.")
                 }
                 RowLayout {
                     spacing: 10
-                    Button {
-                        text: qsTr("Open Media Folder")
-                        highlighted: true
-                        Material.roundedScale: theme.radius
-                        onClicked: backend.pickAndIndexFolder()
+                    Rectangle {
+                        height: 36
+                        width: openBtnLbl.implicitWidth + 28
+                        radius: Math.min(6, theme.radius)
+                        color: theme.accent
+                        Text {
+                            id: openBtnLbl
+                            anchors.centerIn: parent
+                            text: qsTr("Open Media Folder")
+                            color: theme.accentForeground
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.pickAndIndexFolder()
+                        }
                     }
                     CheckBox {
                         text: qsTr("Transcribe speech (Whisper)")
@@ -192,7 +274,7 @@ ApplicationWindow {
             }
         }
 
-        // Floating Top Toolbar (Mode Switch + Live Search + Threshold + Controls)
+        // Floating Top Toolbar
         Rectangle {
             id: topBar
             anchors.top: parent.top
@@ -204,12 +286,13 @@ ApplicationWindow {
             color: Qt.rgba(0.075, 0.082, 0.105, 0.90)
             border.color: Qt.rgba(1, 1, 1, 0.10)
             border.width: 1
+            z: 15
 
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 12
                 anchors.rightMargin: 12
-                spacing: 10
+                spacing: 8
 
                 // Mode Switch: Explorer vs Organizer
                 Rectangle {
@@ -226,7 +309,7 @@ ApplicationWindow {
                         spacing: 2
 
                         Rectangle {
-                            width: explorerLbl.implicitWidth + 22
+                            width: explorerLbl.implicitWidth + 20
                             height: 28
                             radius: Math.min(4, theme.radius)
                             color: !win.organizerMode ? theme.accent : "transparent"
@@ -246,7 +329,7 @@ ApplicationWindow {
                         }
 
                         Rectangle {
-                            width: organizerLbl.implicitWidth + 22
+                            width: organizerLbl.implicitWidth + 20
                             height: 28
                             radius: Math.min(4, theme.radius)
                             color: win.organizerMode ? theme.accent : "transparent"
@@ -267,7 +350,6 @@ ApplicationWindow {
                     }
                 }
 
-                // Open folder button
                 ToolButton {
                     text: qsTr("Folder")
                     font.pixelSize: 12
@@ -330,7 +412,6 @@ ApplicationWindow {
                             onTriggered: backend.setSearchQuery(searchField.text)
                         }
 
-                        // Match count pill + latency
                         Rectangle {
                             visible: backend.searchQuery.length > 0
                             implicitWidth: matchTxt.implicitWidth + 14
@@ -371,14 +452,9 @@ ApplicationWindow {
                 RowLayout {
                     visible: backend.searchQuery.length > 0
                     spacing: 4
-                    Text {
-                        text: qsTr("Cutoff")
-                        color: "#94a3b8"
-                        font.pixelSize: 11
-                    }
+                    Text { text: qsTr("Cutoff"); color: "#94a3b8"; font.pixelSize: 11 }
                     Slider {
-                        id: threshSlider
-                        Layout.preferredWidth: 88
+                        Layout.preferredWidth: 80
                         from: 0.10
                         to: 0.55
                         stepSize: 0.01
@@ -388,17 +464,61 @@ ApplicationWindow {
                     Text {
                         color: "#cbd5e1"
                         font.pixelSize: 11
-                        text: {
-                            void translator.language
-                            return Math.round(backend.searchThreshold * 100) + "%"
-                        }
+                        text: Math.round(backend.searchThreshold * 100) + "%"
+                    }
+                }
+
+                // All 4D Snakes toggle pill
+                Rectangle {
+                    visible: backend.itemCount > 0
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: snakesLbl.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: viewport.showAllSnakes ? Qt.alpha(theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.07)
+                    border.color: viewport.showAllSnakes ? Qt.alpha(theme.accent, 0.6) : Qt.rgba(1, 1, 1, 0.12)
+                    border.width: 1
+                    Text {
+                        id: snakesLbl
+                        anchors.centerIn: parent
+                        text: qsTr("4D Snakes")
+                        color: viewport.showAllSnakes ? theme.accent : "#cbd5e1"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: viewport.showAllSnakes = !viewport.showAllSnakes
+                    }
+                }
+
+                // GMM Clusters toggle pill
+                Rectangle {
+                    visible: backend.gmmClusters.length > 0
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: clsLbl.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: viewport.showClusterBubbles ? Qt.alpha(theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.07)
+                    border.color: viewport.showClusterBubbles ? Qt.alpha(theme.accent, 0.6) : Qt.rgba(1, 1, 1, 0.12)
+                    border.width: 1
+                    Text {
+                        id: clsLbl
+                        anchors.centerIn: parent
+                        text: qsTr("GMM (%1)").arg(backend.gmmClusters.length)
+                        color: viewport.showClusterBubbles ? theme.accent : "#cbd5e1"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: viewport.showClusterBubbles = !viewport.showClusterBubbles
                     }
                 }
 
                 // Embedding projection space selector
                 ComboBox {
-                    id: spaceCombo
-                    Layout.preferredWidth: 118
+                    Layout.preferredWidth: 112
                     Layout.preferredHeight: 34
                     font.pixelSize: 12
                     Material.roundedScale: theme.radius
@@ -416,7 +536,7 @@ ApplicationWindow {
                 Rectangle {
                     visible: backend.fp8Supported
                     Layout.preferredHeight: 28
-                    Layout.preferredWidth: precLbl.implicitWidth + 16
+                    Layout.preferredWidth: precLbl.implicitWidth + 14
                     radius: Math.min(4, theme.radius)
                     color: backend.fp8Enabled ? Qt.alpha(theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.07)
                     border.color: backend.fp8Enabled ? Qt.alpha(theme.accent, 0.6) : Qt.rgba(1, 1, 1, 0.12)
@@ -445,7 +565,7 @@ ApplicationWindow {
             }
         }
 
-        // Hovered Thumbnail Enlarged Info & Transcript Quote Card
+        // Hovered Thumbnail / 4D Snake Section Info Card
         HoverCard {
             id: hoverCard
             info: backend.hoveredInfo
@@ -454,6 +574,89 @@ ApplicationWindow {
             boundsWidth: win.organizerMode ? (root.width - organizerPanel.width) : root.width
             boundsHeight: root.height
             organizerMode: win.organizerMode
+        }
+
+        // Blown-up 4D Snake Section Timeline HUD
+        SnakeHud {
+            id: snakeHud
+            anchors.left: parent.left
+            anchors.right: win.organizerMode ? organizerPanel.left : parent.right
+            anchors.bottom: bottomPill.top
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.bottomMargin: 10
+            hoveredSection: viewport.hoveredSectionIndex
+        }
+
+        // Quick-access GMM+AIC Cluster Folder Strip (bottom-center above status pill when not in snake mode)
+        Rectangle {
+            id: clusterStrip
+            visible: backend.gmmClusters.length > 0 && backend.inspectedIndex < 0 && backend.activeClusterId < 0
+            anchors.left: parent.left
+            anchors.bottom: bottomPill.top
+            anchors.leftMargin: 14
+            anchors.bottomMargin: 8
+            height: 34
+            width: Math.min(clusterStripRow.implicitWidth + 20, (win.organizerMode ? organizerPanel.x : root.width) - 28)
+            radius: theme.radius
+            color: Qt.rgba(0.075, 0.082, 0.105, 0.88)
+            border.color: Qt.rgba(1, 1, 1, 0.09)
+            border.width: 1
+            clip: true
+            z: 12
+
+            Row {
+                id: clusterStripRow
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.leftMargin: 10
+                spacing: 6
+
+                Text {
+                    text: qsTr("GMM Folders:")
+                    color: "#7e8aa0"
+                    font.pixelSize: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Repeater {
+                    model: backend.gmmClusters
+                    Rectangle {
+                        height: 24
+                        width: chipRow.implicitWidth + 14
+                        radius: Math.min(4, theme.radius)
+                        color: chipHover.hovered ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.05)
+                        border.color: chipHover.hovered ? theme.accent : Qt.alpha(modelData.color, 0.55)
+                        border.width: 1
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        HoverHandler { id: chipHover }
+
+                        Row {
+                            id: chipRow
+                            anchors.centerIn: parent
+                            spacing: 5
+                            Rectangle {
+                                width: 7; height: 7; radius: 3.5
+                                color: modelData.color
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                                text: modelData.label + " (" + modelData.memberCount + ")"
+                                color: "#e2e8f0"
+                                font.pixelSize: 11
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.openClusterFolder(modelData.clusterId)
+                        }
+                    }
+                }
+            }
         }
 
         // Slide-out Organizer Side Panel
@@ -479,6 +682,7 @@ ApplicationWindow {
             color: backend.statusIsError ? Qt.rgba(0.32, 0.08, 0.10, 0.94) : Qt.rgba(0.075, 0.082, 0.105, 0.88)
             border.color: backend.statusIsError ? "#ef4444" : Qt.rgba(1, 1, 1, 0.09)
             border.width: 1
+            z: 15
 
             RowLayout {
                 id: bottomRow
@@ -487,11 +691,8 @@ ApplicationWindow {
                 anchors.rightMargin: 12
                 spacing: 10
 
-                // Live status dot
                 Rectangle {
-                    width: 8
-                    height: 8
-                    radius: 4
+                    width: 8; height: 8; radius: 4
                     color: backend.indexing ? theme.accent : (backend.modelReady ? "#34d399" : "#f59e0b")
                 }
 
@@ -502,11 +703,11 @@ ApplicationWindow {
                     text: {
                         void translator.language
                         var countStr = qsTr("%n items", "", backend.itemCount)
-                        return backend.modelStatus + (backend.itemCount > 0 ? "  ·  " + countStr : "")
+                        var whisperStr = backend.transcribeSpeech ? " · Whisper ON" : ""
+                        return backend.modelStatus + whisperStr + (backend.itemCount > 0 ? "  ·  " + countStr : "")
                     }
                 }
 
-                // Indexing progress
                 RowLayout {
                     visible: backend.indexing
                     spacing: 8
@@ -534,7 +735,6 @@ ApplicationWindow {
                     }
                 }
 
-                // Status / error toast
                 Text {
                     visible: !backend.indexing && backend.statusBanner.length > 0
                     color: backend.statusIsError ? "#fecaca" : "#f1f5f9"
@@ -553,9 +753,9 @@ ApplicationWindow {
             }
         }
 
-        // Subtle camera hint in bottom-right (Explorer mode)
+        // Subtle camera hint in bottom-right
         Rectangle {
-            visible: !win.organizerMode && backend.itemCount > 0
+            visible: !win.organizerMode && backend.itemCount > 0 && backend.inspectedIndex < 0
             anchors.bottom: parent.bottom
             anchors.right: parent.right
             anchors.margins: 14
@@ -570,8 +770,14 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 color: "#8892a6"
                 font.pixelSize: 11
-                text: qsTr("Drag: orbit · Shift+Drag: pan · Wheel: zoom · Click: play · ?: shortcuts")
+                text: qsTr("Click video: 4D snake · Double-click: play · Click cluster pill: folder · ?: shortcuts")
             }
+        }
+
+        // Familiar Folder-Looking UI for Clicked GMM+AIC Cluster
+        ClusterFolderView {
+            anchors.fill: parent
+            onRequestOrganizeCluster: () => { win.organizerMode = true }
         }
 
         // Keyboard shortcuts help overlay (?)
