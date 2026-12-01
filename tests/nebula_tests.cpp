@@ -463,6 +463,54 @@ private slots:
         QCOMPARE(secLabels[1], QString("Node Setup"));
     }
 
+    void customAxesProjectsMetadataAndRestoresUmap() {
+        QTemporaryDir dir;
+        const QString dbPath = dir.filePath("axes_test.db");
+        {
+            nebula::MediaStore store;
+            QString err;
+            QVERIFY(store.open(dbPath, err));
+            constexpr int D = nebula::ClipstralEngine::kEmbedDim;
+            for (int i = 0; i < 6; ++i) {
+                nebula::MediaItem it;
+                it.folder = dir.path();
+                it.filename = QString("vid_%1.mp4").arg(i);
+                it.path = dir.filePath(it.filename);
+                it.mtime = 1700000000 + i * 86400;
+                it.sizeBytes = (i + 1) * 10 * 1024 * 1024;
+                it.durationSec = (i + 1) * 60.0; // 1m .. 6m
+                it.width = 1920;
+                it.height = 1080;
+                it.mediaType = "video";
+                it.visualEmbed.assign(D, 0.0f);
+                it.visualEmbed[i % 3] = 1.0f;
+                it.combinedEmbed = it.visualEmbed;
+                // Increasing speech density with i
+                it.transcriptPreview = QString("word ").repeated((i + 1) * 20);
+                QVERIFY(store.upsertItem(it) > 0);
+            }
+        }
+
+        FakeFilePicker picker;
+        Backend backend(dbPath, dir.filePath("missing_model"), &picker);
+        QCOMPARE(backend.itemCount(), 6);
+        QCOMPARE(backend.projectionMode(), QString("umap"));
+        const float umapX0 = backend.items()[0].posX;
+
+        backend.applyCustomAxes("Length", "Talkiness", "Size");
+        QCOMPARE(backend.projectionMode(), QString("axes"));
+        // Longest video (index 5) must have strictly greater X than shortest video (index 0)
+        QVERIFY(backend.items()[5].posX > backend.items()[0].posX);
+        // Largest video (index 5) must have strictly greater Z than smallest video (index 0)
+        QVERIFY(backend.items()[5].posZ > backend.items()[0].posZ);
+        QCOMPARE(backend.axisMeta().value("xTitle").toString(), QString("Length"));
+
+        // Switching back to UMAP restores original SQLite UMAP positions intact!
+        backend.useUmapProjection();
+        QCOMPARE(backend.projectionMode(), QString("umap"));
+        QVERIFY(std::fabs(backend.items()[0].posX - umapX0) < 1e-4f);
+    }
+
 private:
     static void write(const QString &path, const QByteArray &contents) {
         QFile file(path);

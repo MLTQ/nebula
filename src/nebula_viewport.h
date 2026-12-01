@@ -16,6 +16,7 @@
 struct ViewportNode {
     int64_t mediaId = 0;
     QVector3D pos;
+    QVector3D targetPos;
     float aspect = 16.0f / 9.0f;
     float targetScale = 1.0f;
     float targetSaturation = 1.0f;
@@ -45,7 +46,9 @@ struct ClusterBubble {
     QString label;
     int memberCount = 0;
     QVector3D center;
+    QVector3D targetCenter;
     float radius = 0.25f;
+    float targetRadius = 0.25f;
 };
 
 // Hardware-accelerated OpenGL 3.3 Core 3D UMAP thumbnail nebula.
@@ -68,6 +71,7 @@ class NebulaViewport : public QQuickFramebufferObject {
     Q_PROPERTY(bool boxSelecting READ boxSelecting NOTIFY selectionBoxChanged)
     Q_PROPERTY(QRectF selectionBox READ selectionBox NOTIFY selectionBoxChanged)
     Q_PROPERTY(QVariantList clusterBadges READ clusterBadges NOTIFY clusterBadgesChanged)
+    Q_PROPERTY(QVariantList axisLabels READ axisLabels NOTIFY axisLabelsChanged)
 
 public:
     explicit NebulaViewport(QQuickItem *parent = nullptr);
@@ -103,6 +107,8 @@ public:
     bool boxSelecting() const { return m_boxSelecting; }
     QRectF selectionBox() const { return m_selectionBox; }
     QVariantList clusterBadges() const { return m_clusterBadges; }
+    QVariantList axisLabels() const { return m_axisLabels; }
+    bool customAxesActive() const { return m_backend && m_backend->projectionMode() == "axes"; }
 
     Q_INVOKABLE void resetCamera();
     Q_INVOKABLE void focusMatches();
@@ -145,6 +151,7 @@ signals:
     void hoveredChanged();
     void selectionBoxChanged();
     void clusterBadgesChanged();
+    void axisLabelsChanged();
     void nodeClicked(int index);
     void nodeDoubleClicked(int index);
 
@@ -170,6 +177,7 @@ private:
     int pickNodeAt(const QPointF &pos, QPointF *outScreenCenter = nullptr) const;
     int pickSnakeSectionAt(const QPointF &pos, QPointF *outScreenCenter = nullptr) const;
     void updateClusterBadges();
+    void updateAxisLabels();
     QMatrix4x4 buildViewProjMatrix() const;
     QVector3D cameraEye() const;
     void selectNodesInRect(const QRectF &rect, bool additive);
@@ -195,6 +203,7 @@ private:
     std::vector<AmbientSnakePath> m_ambientSnakes;
     std::vector<ClusterBubble> m_clusterBubbles;
     QVariantList m_clusterBadges;
+    QVariantList m_axisLabels;
 
     std::vector<float> m_curSat;
     std::vector<float> m_curOpacity;

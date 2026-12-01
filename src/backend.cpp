@@ -1,6 +1,7 @@
 #include "backend.h"
 #include "portalfilepicker.h"
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
+#include <numeric>
 
 namespace {
 
@@ -87,6 +90,10 @@ Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *pic
         m_llmConfig.model = m_store.getSetting("llm_model", qEnvironmentVariable("NEBULA_LLM_MODEL"));
         m_llmConfig.apiKey = m_store.getSetting("llm_api_key", qEnvironmentVariable("NEBULA_LLM_API_KEY"));
         m_llmConfig.useVision = (m_store.getSetting("llm_use_vision", "1") != "0");
+
+        m_axisXExpr = m_store.getSetting("axis_x_expr", "Length");
+        m_axisYExpr = m_store.getSetting("axis_y_expr", "comedic");
+        m_axisZExpr = m_store.getSetting("axis_z_expr", "calm");
 
         const QString savedRoot = m_store.getSetting("last_root_dir");
         if (!savedRoot.isEmpty() && QFileInfo::exists(savedRoot) && QFileInfo(savedRoot).isDir())
@@ -320,10 +327,13 @@ void Backend::cancelIndexing() {
 void Backend::recomputeLayoutNow() {
     if (m_indexing || m_items.empty())
         return;
+    m_projectionMode = QStringLiteral("umap");
+    m_axisMeta.clear();
     nebula::MediaIndexer indexer(m_engine, m_tokenizer, m_store);
     QString err;
     if (indexer.recomputeLayout(m_rootDir, m_embeddingMode, err)) {
         reloadLibraryFromStore(false);
+        emit layoutModeChanged();
         setBanner(tr("Recomputed 3D UMAP & %1 GMM-AIC clusters for %2 items.")
                       .arg(m_clusters.size())
                       .arg(m_items.size()),
@@ -331,6 +341,349 @@ void Backend::recomputeLayoutNow() {
     } else if (!err.isEmpty()) {
         setBanner(tr("Layout failed: %1").arg(err), true);
     }
+}
+
+void Backend::useUmapProjection() {
+    if (m_projectionMode == "umap")
+        return;
+    m_projectionMode = QStringLiteral("umap");
+    m_axisMeta.clear();
+    reloadLibraryFromStore(false);
+    emit layoutModeChanged();
+}
+
+void Backend::applyCustomAxes(const QString &xExpr, const QString &yExpr, const QString &zExpr) {
+    if (m_items.empty()) {
+        setBanner(tr("Index a media folder first before setting custom 3D axes."), false);
+        return;
+    }
+
+    const QString ex = xExpr.trimmed().isEmpty() ? QStringLiteral("Length") : xExpr.trimmed();
+    const QString ey = yExpr.trimmed().isEmpty() ? QStringLiteral("comedic") : yExpr.trimmed();
+    const QString ez = zExpr.trimmed().isEmpty() ? QStringLiteral("calm") : zExpr.trimmed();
+
+    m_axisXExpr = ex;
+    m_axisYExpr = ey;
+    m_axisZExpr = ez;
+    m_store.setSetting("axis_x_expr", ex);
+    m_store.setSetting("axis_y_expr", ey);
+    m_store.setSetting("axis_z_expr", ez);
+
+    const size_t n = m_items.size();
+    auto calText = [](float raw) { return std::max(0.0f, (raw - 0.18f) / 0.82f); };
+
+    auto scoreItemForEmbed = [&](const nebula::MediaItem &it, const std::vector<float> &qEmb) -> float {
+        float best = 0.0f;
+        int parts = 0;
+        float sum = 0.0f;
+        if (!it.visualEmbed.empty()) {
+            float v = dotProduct(qEmb, it.visualEmbed);
+            sum += v; ++parts;
+            best = std::max(best, v);
+        }
+        if (!it.textEmbed.empty()) {
+            float t = calText(dotProduct(qEmb, it.textEmbed));
+            sum += t; ++parts;
+            best = std::max(best, t);
+        }
+        if (!it.combinedEmbed.empty()) {
+            float c = std::max(0.0f, dotProduct(qEmb, it.combinedEmbed) - 0.04f);
+            sum += c; ++parts;
+            best = std::max(best, c);
+        }
+        float bestChunk = 0.0f;
+        for (const auto &ch : it.chunks)
+            bestChunk = std::max(bestChunk, calText(dotProduct(qEmb, ch.embed)));
+        best = std::max(best, bestChunk);
+        float avg = (parts > 0) ? (sum / float(parts)) : 0.0f;
+        // Blend mean affinity with peak scene/chunk affinity for smooth separation
+        return 0.55f * best + 0.45f * avg;
+    };
+
+    auto scoreSectionForEmbed = [&](const nebula::VideoSection &sec, const std::vector<float> &qEmb) -> float {
+        float best = 0.0f;
+        if (!sec.visualEmbed.empty())
+            best = std::max(best, dotProduct(qEmb, sec.visualEmbed));
+        if (!sec.textEmbed.empty())
+            best = std::max(best, calText(dotProduct(qEmb, sec.textEmbed)));
+        if (!sec.combinedEmbed.empty())
+            best = std::max(best, std::max(0.0f, dotProduct(qEmb, sec.combinedEmbed) - 0.04f));
+        return best;
+    };
+
+    auto formatFileSize = [](int64_t bytes) -> QString {
+        if (bytes >= (int64_t(1) << 30))
+            return QString("%1 GB").arg(double(bytes) / double(int64_t(1) << 30), 0, 'f', 1);
+        if (bytes >= (int64_t(1) << 20))
+            return QString("%1 MB").arg(double(bytes) / double(int64_t(1) << 20), 0, 'f', 0);
+        return QString("%1 KB").arg(std::max<int64_t>(1, bytes / 1024));
+    };
+
+    auto niceCap = [](QString s) -> QString {
+        s = s.trimmed();
+        if (!s.isEmpty())
+            s[0] = s[0].toUpper();
+        return s;
+    };
+
+    struct AxisResult {
+        std::vector<float> coords;
+        std::vector<std::vector<float>> secCoords;
+        QString title;
+        QString negLabel;
+        QString posLabel;
+        bool ok = true;
+        QString error;
+    };
+
+    auto evaluateAxis = [&](const QString &expr) -> AxisResult {
+        AxisResult res;
+        res.coords.assign(n, 0.0f);
+        res.secCoords.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            res.secCoords[i].assign(m_items[i].sections.size(), 0.0f);
+
+        const QString low = expr.trimmed().toLower();
+        std::vector<double> raw(n, 0.0);
+        std::vector<std::vector<double>> secRaw(n);
+        for (size_t i = 0; i < n; ++i)
+            secRaw[i].resize(m_items[i].sections.size(), 0.0);
+
+        bool isMeta = false;
+        if (low == "length" || low == "duration" || low == "runtime" || low == "video length") {
+            isMeta = true;
+            res.title = tr("Length");
+            double minD = 1e18, maxD = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                double d = std::max(0.0, m_items[i].durationSec);
+                raw[i] = std::log1p(d);
+                minD = std::min(minD, d);
+                maxD = std::max(maxD, d);
+                for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                    secRaw[i][s] = std::log1p(std::max(0.0, m_items[i].sections[s].endSec));
+            }
+            res.negLabel = formatDuration(minD > 1e17 ? 0.0 : minD);
+            res.posLabel = formatDuration(maxD);
+        } else if (low == "size" || low == "file size" || low == "filesize") {
+            isMeta = true;
+            res.title = tr("File Size");
+            int64_t minB = std::numeric_limits<int64_t>::max(), maxB = 0;
+            for (size_t i = 0; i < n; ++i) {
+                int64_t b = std::max<int64_t>(0, m_items[i].sizeBytes);
+                raw[i] = std::log1p(double(b));
+                minB = std::min(minB, b);
+                maxB = std::max(maxB, b);
+                for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                    secRaw[i][s] = raw[i];
+            }
+            res.negLabel = formatFileSize(minB == std::numeric_limits<int64_t>::max() ? 0 : minB);
+            res.posLabel = formatFileSize(maxB);
+        } else if (low == "resolution" || low == "quality" || low == "pixels") {
+            isMeta = true;
+            res.title = tr("Resolution");
+            int minH = 99999, maxH = 0;
+            for (size_t i = 0; i < n; ++i) {
+                double px = std::max(1.0, double(m_items[i].width) * double(m_items[i].height));
+                raw[i] = std::log1p(px);
+                if (m_items[i].height > 0) {
+                    minH = std::min(minH, m_items[i].height);
+                    maxH = std::max(maxH, m_items[i].height);
+                }
+                for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                    secRaw[i][s] = raw[i];
+            }
+            res.negLabel = (minH < 99999) ? QString("%1p").arg(minH) : tr("Low");
+            res.posLabel = (maxH > 0) ? QString("%1p").arg(maxH) : tr("High");
+        } else if (low == "date" || low == "newest" || low == "recent" || low == "modified" || low == "age" || low == "oldest") {
+            isMeta = true;
+            const bool invert = (low == "age" || low == "oldest");
+            res.title = invert ? tr("Age") : tr("Date");
+            int64_t minT = std::numeric_limits<int64_t>::max(), maxT = 0;
+            for (size_t i = 0; i < n; ++i) {
+                raw[i] = invert ? -double(m_items[i].mtime) : double(m_items[i].mtime);
+                minT = std::min(minT, m_items[i].mtime);
+                maxT = std::max(maxT, m_items[i].mtime);
+                for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                    secRaw[i][s] = raw[i];
+            }
+            QString oldStr = (minT < std::numeric_limits<int64_t>::max())
+                ? QDateTime::fromSecsSinceEpoch(minT).toString("yyyy-MM") : tr("Older");
+            QString newStr = (maxT > 0)
+                ? QDateTime::fromSecsSinceEpoch(maxT).toString("yyyy-MM") : tr("Newer");
+            res.negLabel = invert ? newStr : oldStr;
+            res.posLabel = invert ? oldStr : newStr;
+        } else if (low == "speech" || low == "talkiness" || low == "talking" || low == "transcript" || low == "spoken") {
+            isMeta = true;
+            res.title = tr("Talkiness");
+            res.negLabel = tr("Silent / Visual");
+            res.posLabel = tr("Heavy Speech");
+            for (size_t i = 0; i < n; ++i) {
+                double chars = 0.0;
+                for (const auto &ch : m_items[i].chunks)
+                    chars += double(ch.text.size());
+                if (chars == 0.0)
+                    chars = double(m_items[i].transcriptPreview.size());
+                double dur = std::max(m_items[i].durationSec, 10.0);
+                raw[i] = std::log1p(chars / dur * 60.0);
+                for (size_t s = 0; s < m_items[i].sections.size(); ++s) {
+                    const auto &sec = m_items[i].sections[s];
+                    double sdur = std::max(sec.endSec - sec.startSec, 4.0);
+                    secRaw[i][s] = std::log1p(double(sec.snippet.size()) / sdur * 60.0);
+                }
+            }
+        }
+
+        if (!isMeta) {
+            if (!m_modelReady) {
+                res.ok = false;
+                res.error = tr("Clipstral model is still loading—semantic axis \"%1\" needs the GPU encoder.").arg(expr);
+                return res;
+            }
+
+            // Detect bipolar contrast ("serious vs comedic", "calm / chaotic", "dark <-> bright")
+            static const QRegularExpression bipolarRx(R"(\s+(?:vs\.?|versus|to|<->|↔)\s+|\s*/\s*)",
+                                                      QRegularExpression::CaseInsensitiveOption);
+            auto bm = bipolarRx.match(expr);
+            if (bm.hasMatch()) {
+                const QString negTerm = expr.left(bm.capturedStart()).trimmed();
+                const QString posTerm = expr.mid(bm.capturedEnd()).trimmed();
+                auto negEmb = m_engine.encodeText(m_tokenizer.encode(negTerm));
+                auto posEmb = m_engine.encodeText(m_tokenizer.encode(posTerm));
+                res.title = QString("%1 ↔ %2").arg(niceCap(negTerm), niceCap(posTerm));
+                res.negLabel = niceCap(negTerm);
+                res.posLabel = niceCap(posTerm);
+                for (size_t i = 0; i < n; ++i) {
+                    raw[i] = double(scoreItemForEmbed(m_items[i], posEmb) - scoreItemForEmbed(m_items[i], negEmb));
+                    for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                        secRaw[i][s] = double(scoreSectionForEmbed(m_items[i].sections[s], posEmb) -
+                                              scoreSectionForEmbed(m_items[i].sections[s], negEmb));
+                }
+            } else {
+                auto posEmb = m_engine.encodeText(m_tokenizer.encode(expr));
+                res.title = niceCap(expr);
+                res.negLabel = tr("Less %1").arg(expr.toLower());
+                res.posLabel = niceCap(expr);
+                for (size_t i = 0; i < n; ++i) {
+                    raw[i] = double(scoreItemForEmbed(m_items[i], posEmb));
+                    for (size_t s = 0; s < m_items[i].sections.size(); ++s)
+                        secRaw[i][s] = double(scoreSectionForEmbed(m_items[i].sections[s], posEmb));
+                }
+            }
+        }
+
+        // Normalize into [-0.86, +0.86] using a 72% clipped z-score + 28% rank-percentile blend
+        // so real cluster gaps stay visible while outliers never squash the rest of the library.
+        double mean = 0.0;
+        for (double v : raw)
+            mean += v;
+        mean /= double(std::max<size_t>(n, 1));
+        double var = 0.0;
+        for (double v : raw)
+            var += (v - mean) * (v - mean);
+        double sd = std::sqrt(var / double(std::max<size_t>(n, 1)));
+
+        std::vector<size_t> rankIdx(n);
+        std::iota(rankIdx.begin(), rankIdx.end(), 0);
+        std::sort(rankIdx.begin(), rankIdx.end(), [&](size_t a, size_t b) { return raw[a] < raw[b]; });
+        std::vector<double> rankNorm(n, 0.0);
+        if (n > 1) {
+            for (size_t r = 0; r < n; ++r)
+                rankNorm[rankIdx[r]] = (2.0 * double(r) / double(n - 1)) - 1.0;
+        }
+
+        const bool constant = (sd < 1e-8);
+        for (size_t i = 0; i < n; ++i) {
+            if (constant) {
+                res.coords[i] = 0.0f;
+            } else {
+                double z = std::clamp((raw[i] - mean) / (2.2 * sd), -1.0, 1.0);
+                res.coords[i] = static_cast<float>((0.72 * z + 0.28 * rankNorm[i]) * 0.86);
+            }
+            for (size_t s = 0; s < secRaw[i].size(); ++s) {
+                if (constant) {
+                    res.secCoords[i][s] = 0.0f;
+                } else {
+                    double sz = std::clamp((secRaw[i][s] - mean) / (2.2 * sd), -1.0, 1.0);
+                    res.secCoords[i][s] = static_cast<float>(sz * 0.90);
+                }
+            }
+        }
+        return res;
+    };
+
+    auto rx = evaluateAxis(ex);
+    if (!rx.ok) { setBanner(rx.error, false); return; }
+    auto ry = evaluateAxis(ey);
+    if (!ry.ok) { setBanner(ry.error, false); return; }
+    auto rz = evaluateAxis(ez);
+    if (!rz.ok) { setBanner(rz.error, false); return; }
+
+    for (size_t i = 0; i < n; ++i) {
+        m_items[i].posX = rx.coords[i];
+        m_items[i].posY = ry.coords[i];
+        m_items[i].posZ = rz.coords[i];
+        const size_t nSec = m_items[i].sections.size();
+        for (size_t s = 0; s < nSec; ++s) {
+            // Subtle deterministic spiral micro-offset prevents identical sections from overlapping
+            float tNorm = (nSec > 1) ? (float(s) / float(nSec - 1) - 0.5f) : 0.0f;
+            float ang = tNorm * 3.5f;
+            m_items[i].sections[s].posX = std::clamp(rx.secCoords[i][s] + std::cos(ang) * 0.03f, -1.05f, 1.05f);
+            m_items[i].sections[s].posY = std::clamp(ry.secCoords[i][s] + tNorm * 0.04f, -1.05f, 1.05f);
+            m_items[i].sections[s].posZ = std::clamp(rz.secCoords[i][s] + std::sin(ang) * 0.03f, -1.05f, 1.05f);
+        }
+    }
+
+    // Recompute each GMM cluster's 3D centroid & spread in the new custom axis space
+    // so diffuse color blobs and folder pills move seamlessly with their videos!
+    for (auto &ci : m_clusters) {
+        ci.centerX = 0.0f;
+        ci.centerY = 0.0f;
+        ci.centerZ = 0.0f;
+        ci.memberCount = 0;
+        ci.radius = 0.16f;
+    }
+    for (const auto &it : m_items) {
+        for (auto &ci : m_clusters) {
+            if (ci.clusterId == it.clusterId) {
+                ci.centerX += it.posX;
+                ci.centerY += it.posY;
+                ci.centerZ += it.posZ;
+                ci.memberCount++;
+                break;
+            }
+        }
+    }
+    for (auto &ci : m_clusters) {
+        if (ci.memberCount > 0) {
+            ci.centerX /= float(ci.memberCount);
+            ci.centerY /= float(ci.memberCount);
+            ci.centerZ /= float(ci.memberCount);
+        }
+    }
+    for (const auto &it : m_items) {
+        for (auto &ci : m_clusters) {
+            if (ci.clusterId == it.clusterId) {
+                float dx = it.posX - ci.centerX;
+                float dy = it.posY - ci.centerY;
+                float dz = it.posZ - ci.centerZ;
+                ci.radius = std::max(ci.radius, std::sqrt(dx * dx + dy * dy + dz * dz) + 0.14f);
+                break;
+            }
+        }
+    }
+
+    m_projectionMode = QStringLiteral("axes");
+    m_axisMeta = QVariantMap{
+        {"xTitle", rx.title}, {"xNeg", rx.negLabel}, {"xPos", rx.posLabel},
+        {"yTitle", ry.title}, {"yNeg", ry.negLabel}, {"yPos", ry.posLabel},
+        {"zTitle", rz.title}, {"zNeg", rz.negLabel}, {"zPos", rz.posLabel},
+    };
+
+    emit layoutModeChanged();
+    emit libraryChanged();
+    emit clustersChanged();
+    emit snakeChanged();
+    setBanner(tr("3D Axes: X = %1 · Y = %2 · Z = %3").arg(rx.title, ry.title, rz.title), false);
 }
 
 void Backend::clearCache() {
@@ -346,6 +699,8 @@ void Backend::clearCache() {
     m_rootDir.clear();
     m_items.clear();
     m_clusters.clear();
+    m_projectionMode = QStringLiteral("umap");
+    m_axisMeta.clear();
     m_selectedIds.clear();
     m_inspectedIndex = -1;
     m_activeClusterId = -1;
@@ -363,6 +718,7 @@ void Backend::clearCache() {
 
     emit libraryChanged();
     emit clustersChanged();
+    emit layoutModeChanged();
     emit snakeChanged();
     emit activeClusterChanged();
     emit selectionChanged();
@@ -1331,6 +1687,7 @@ void Backend::reloadLibraryFromStore(bool allowAutoLayout) {
 
     emit libraryChanged();
     emit clustersChanged();
+    emit layoutModeChanged();
     emit snakeChanged();
     emit activeClusterChanged();
     emit historyChanged();

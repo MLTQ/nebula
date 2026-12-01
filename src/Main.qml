@@ -20,7 +20,7 @@ ApplicationWindow {
 
     property bool organizerMode: false
     property bool helpVisible: false
-    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus || labelerPopover.hasTextFocus
+    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus || labelerPopover.hasTextFocus || axesPopover.hasTextFocus
 
     // Keyboard-first shortcuts
     Shortcut {
@@ -40,6 +40,8 @@ ApplicationWindow {
                 win.helpVisible = false
             } else if (labelerPopover.open) {
                 labelerPopover.open = false
+            } else if (axesPopover.open) {
+                axesPopover.open = false
             } else if (backend.activeClusterId >= 0) {
                 backend.closeClusterFolder()
             } else if (backend.inspectedIndex >= 0) {
@@ -199,6 +201,33 @@ ApplicationWindow {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: backend.openClusterFolder(modelData.clusterId)
+                }
+            }
+        }
+
+        // Projected 3D Custom Axes Endpoint Labels (when in Custom X/Y/Z Axes mode)
+        Repeater {
+            model: (backend.projectionMode === "axes" && backend.activeClusterId < 0)
+                   ? viewport.axisLabels : []
+
+            Rectangle {
+                x: Math.max(12, Math.min((win.organizerMode ? organizerPanel.x : root.width) - width - 12, modelData.x - width * 0.5))
+                y: Math.max(74, Math.min(root.height - 96, modelData.y - height * 0.5))
+                height: modelData.isPositive ? 24 : 20
+                width: axTxt.implicitWidth + 14
+                radius: Math.min(5, theme.radius)
+                color: modelData.isPositive ? Qt.rgba(0.06, 0.07, 0.095, 0.90) : Qt.rgba(0.06, 0.07, 0.095, 0.72)
+                border.color: modelData.isPositive ? modelData.color : Qt.alpha(modelData.color, 0.40)
+                border.width: 1
+                z: 9
+
+                Text {
+                    id: axTxt
+                    anchors.centerIn: parent
+                    text: modelData.text
+                    color: modelData.isPositive ? modelData.color : "#94a3b8"
+                    font.pixelSize: modelData.isPositive ? 11 : 10
+                    font.weight: modelData.isPositive ? Font.DemiBold : Font.Normal
                 }
             }
         }
@@ -617,6 +646,41 @@ ApplicationWindow {
                     }
                 }
 
+                // Custom 3D Axes popover button (Purposeful X/Y/Z Projection vs Auto UMAP)
+                Rectangle {
+                    visible: backend.itemCount > 0
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: axesBtnLbl.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: (axesPopover.open || backend.projectionMode === "axes")
+                        ? Qt.alpha(theme.accent, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                    border.color: (axesPopover.open || backend.projectionMode === "axes")
+                        ? theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                    border.width: 1
+
+                    Text {
+                        id: axesBtnLbl
+                        anchors.centerIn: parent
+                        text: backend.projectionMode === "axes" ? qsTr("3D Axes") : qsTr("Axes")
+                        color: (axesPopover.open || backend.projectionMode === "axes") ? theme.accent : "#e2e8f0"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            labelerPopover.open = false
+                            axesPopover.open = !axesPopover.open
+                        }
+                    }
+
+                    ToolTip.visible: axesBtnHover.hovered
+                    ToolTip.text: qsTr("Project videos onto custom semantic or metadata 3D axes (e.g. Length, comedic, calm)")
+                    HoverHandler { id: axesBtnHover }
+                }
+
                 // AI Labels popover button (3-tier c-TF-IDF + 220 Taxonomy + Local LLM/VLM)
                 Rectangle {
                     Layout.preferredHeight: 28
@@ -652,7 +716,10 @@ ApplicationWindow {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: labelerPopover.open = !labelerPopover.open
+                        onClicked: {
+                            axesPopover.open = false
+                            labelerPopover.open = !labelerPopover.open
+                        }
                     }
                 }
 
@@ -663,6 +730,14 @@ ApplicationWindow {
                     onClicked: win.helpVisible = !win.helpVisible
                 }
             }
+        }
+
+        // Floating 3D Axes Popover
+        AxesPopover {
+            id: axesPopover
+            anchors.top: topBar.bottom
+            anchors.right: topBar.right
+            anchors.topMargin: 8
         }
 
         // Floating AI Labeling Settings Popover (anchored under top-right of toolbar)

@@ -7,6 +7,7 @@
         <file alias="ClusterFolderView.qml">ClusterFolderView.qml</file>
         <file alias="SnakeHud.qml">SnakeHud.qml</file>
         <file alias="LabelerPopover.qml">LabelerPopover.qml</file>
+        <file alias="AxesPopover.qml">AxesPopover.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
     </qresource>

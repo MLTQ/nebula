@@ -40,6 +40,11 @@ class Backend : public QObject {
     Q_PROPERTY(double lastQueryMs READ lastQueryMs NOTIFY searchResultsChanged)
 
     Q_PROPERTY(QString embeddingMode READ embeddingMode WRITE setEmbeddingMode NOTIFY embeddingModeChanged)
+    Q_PROPERTY(QString projectionMode READ projectionMode NOTIFY layoutModeChanged)
+    Q_PROPERTY(QString axisXExpr READ axisXExpr NOTIFY layoutModeChanged)
+    Q_PROPERTY(QString axisYExpr READ axisYExpr NOTIFY layoutModeChanged)
+    Q_PROPERTY(QString axisZExpr READ axisZExpr NOTIFY layoutModeChanged)
+    Q_PROPERTY(QVariantMap axisMeta READ axisMeta NOTIFY layoutModeChanged)
     Q_PROPERTY(bool transcribeSpeech READ transcribeSpeech WRITE setTranscribeSpeech NOTIFY transcribeSpeechChanged)
     Q_PROPERTY(bool whisperAvailable READ whisperAvailable CONSTANT)
 
@@ -117,6 +122,11 @@ public:
     double lastQueryMs() const { return m_lastQueryMs; }
 
     QString embeddingMode() const { return m_embeddingMode; }
+    QString projectionMode() const { return m_projectionMode; }
+    QString axisXExpr() const { return m_axisXExpr; }
+    QString axisYExpr() const { return m_axisYExpr; }
+    QString axisZExpr() const { return m_axisZExpr; }
+    QVariantMap axisMeta() const { return m_axisMeta; }
     bool transcribeSpeech() const { return m_transcribeSpeech; }
     bool whisperAvailable() const { return !nebula::MediaIndexer::findWhisperExecutable().isEmpty(); }
 
@@ -178,6 +188,8 @@ public:
     Q_INVOKABLE void startIndexing(bool forceReindex = false);
     Q_INVOKABLE void cancelIndexing();
     Q_INVOKABLE void recomputeLayoutNow();
+    Q_INVOKABLE void applyCustomAxes(const QString &xExpr, const QString &yExpr, const QString &zExpr);
+    Q_INVOKABLE void useUmapProjection();
     Q_INVOKABLE void clearCache();
     Q_INVOKABLE void testLlmConnection();
     Q_INVOKABLE void relabelClustersAsync(bool useLlm = true);
@@ -221,6 +233,7 @@ signals:
     void libraryChanged();
     void searchResultsChanged();
     void embeddingModeChanged();
+    void layoutModeChanged();
     void transcribeSpeechChanged();
     void indexingChanged();
     void hoveredChanged();
@@ -275,6 +288,11 @@ private:
     double m_lastQueryMs = 0.0;
 
     QString m_embeddingMode = "combined";
+    QString m_projectionMode = "umap"; // "umap" or "axes"
+    QString m_axisXExpr = "Length";
+    QString m_axisYExpr = "comedic";
+    QString m_axisZExpr = "calm";
+    QVariantMap m_axisMeta;
     bool m_transcribeSpeech = true; // Whisper on by default
 
     bool m_indexing = false;
