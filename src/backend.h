@@ -8,10 +8,12 @@
 #include "media_store.h"
 #include "organizer.h"
 
+#include <QFileSystemWatcher>
 #include <QImage>
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <atomic>
@@ -33,9 +35,13 @@ class Backend : public QObject {
     Q_PROPERTY(QString modelStatus READ modelStatus NOTIFY engineChanged)
 
     Q_PROPERTY(QString rootDir READ rootDir NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantList libraries READ libraries NOTIFY librariesChanged)
+    Q_PROPERTY(bool autoWatchEnabled READ autoWatchEnabled WRITE setAutoWatchEnabled NOTIFY autoWatchChanged)
     Q_PROPERTY(int itemCount READ itemCount NOTIFY libraryChanged)
     Q_PROPERTY(int matchingCount READ matchingCount NOTIFY searchResultsChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY searchResultsChanged)
+    Q_PROPERTY(QString similarSourceLabel READ similarSourceLabel NOTIFY searchResultsChanged)
+    Q_PROPERTY(QVariantList searchMatches READ searchMatches NOTIFY searchResultsChanged)
     Q_PROPERTY(double searchThreshold READ searchThreshold WRITE setSearchThreshold NOTIFY searchResultsChanged)
     Q_PROPERTY(double lastQueryMs READ lastQueryMs NOTIFY searchResultsChanged)
 
@@ -44,6 +50,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString axisXExpr READ axisXExpr NOTIFY layoutModeChanged)
     Q_PROPERTY(QString axisYExpr READ axisYExpr NOTIFY layoutModeChanged)
     Q_PROPERTY(QString axisZExpr READ axisZExpr NOTIFY layoutModeChanged)
+    Q_PROPERTY(QString guidedTopic READ guidedTopic NOTIFY layoutModeChanged)
     Q_PROPERTY(QVariantMap axisMeta READ axisMeta NOTIFY layoutModeChanged)
     Q_PROPERTY(bool transcribeSpeech READ transcribeSpeech WRITE setTranscribeSpeech NOTIFY transcribeSpeechChanged)
     Q_PROPERTY(bool whisperAvailable READ whisperAvailable CONSTANT)
@@ -71,6 +78,7 @@ class Backend : public QObject {
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(QVariantList plannedMoves READ plannedMoves NOTIFY planChanged)
     Q_PROPERTY(QString planSummary READ planSummary NOTIFY planChanged)
+    Q_PROPERTY(QVariantList duplicatePairs READ duplicatePairs NOTIFY duplicatesChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
 
@@ -115,9 +123,13 @@ public:
     QString modelStatus() const { return m_modelStatus; }
 
     QString rootDir() const { return m_rootDir; }
+    QVariantList libraries() const;
+    bool autoWatchEnabled() const { return m_autoWatchEnabled; }
     int itemCount() const { return static_cast<int>(m_items.size()); }
     int matchingCount() const { return m_matchingCount; }
     QString searchQuery() const { return m_searchQuery; }
+    QString similarSourceLabel() const { return m_similarSourceLabel; }
+    QVariantList searchMatches() const;
     double searchThreshold() const { return m_searchThreshold; }
     double lastQueryMs() const { return m_lastQueryMs; }
 
@@ -126,6 +138,7 @@ public:
     QString axisXExpr() const { return m_axisXExpr; }
     QString axisYExpr() const { return m_axisYExpr; }
     QString axisZExpr() const { return m_axisZExpr; }
+    QString guidedTopic() const { return m_guidedTopic; }
     QVariantMap axisMeta() const { return m_axisMeta; }
     bool transcribeSpeech() const { return m_transcribeSpeech; }
     bool whisperAvailable() const { return !nebula::MediaIndexer::findWhisperExecutable().isEmpty(); }
@@ -151,6 +164,7 @@ public:
     int selectedCount() const { return m_selectedIds.size(); }
     QVariantList plannedMoves() const;
     QString planSummary() const;
+    QVariantList duplicatePairs() const;
     bool canUndo() const { return m_store.undoableBatchCount() > 0; }
     bool canRedo() const { return m_store.redoableBatchCount() > 0; }
 
@@ -177,6 +191,7 @@ public:
     void setSearchQuery(const QString &query);
     void setSearchThreshold(double threshold);
     void setEmbeddingMode(const QString &mode);
+    void setAutoWatchEnabled(bool enabled);
     void setTranscribeSpeech(bool enabled);
     void setHoveredIndex(int index);
     void setHoveredSectionIndex(int sectionIdx);
@@ -185,16 +200,22 @@ public:
     Q_INVOKABLE void loadModelAsync();
     Q_INVOKABLE void pickAndIndexFolder();
     Q_INVOKABLE void openDirectory(const QString &dirPath, bool startIndexIfEmpty = true);
+    Q_INVOKABLE void switchLibrary(const QString &rootDir);
+    Q_INVOKABLE void removeLibrary(const QString &rootDir);
+    Q_INVOKABLE void clearCurrentLibrary();
     Q_INVOKABLE void startIndexing(bool forceReindex = false);
     Q_INVOKABLE void cancelIndexing();
     Q_INVOKABLE void recomputeLayoutNow();
     Q_INVOKABLE void applyCustomAxes(const QString &xExpr, const QString &yExpr, const QString &zExpr);
+    Q_INVOKABLE void applyGuidedUmap(const QString &topicExpr);
     Q_INVOKABLE void useUmapProjection();
     Q_INVOKABLE void clearCache();
     Q_INVOKABLE void testLlmConnection();
     Q_INVOKABLE void relabelClustersAsync(bool useLlm = true);
     Q_INVOKABLE void relabelInspectedSnakeWithLlm();
     Q_INVOKABLE void cancelRelabeling();
+    Q_INVOKABLE void findSimilarToMedia(int index);
+    Q_INVOKABLE void findSimilarToSection(int mediaIndex, int sectionIndex);
     Q_INVOKABLE void clearSearch();
     Q_INVOKABLE void openMedia(int index, double startSecOverride = -1.0);
     Q_INVOKABLE void openMediaById(qint64 mediaId, double startSecOverride = -1.0);
@@ -209,6 +230,16 @@ public:
     Q_INVOKABLE void openClusterFolder(int clusterId);
     Q_INVOKABLE void closeClusterFolder();
     Q_INVOKABLE void previewMoveClusterToDisk(int clusterId);
+    Q_INVOKABLE void renameCluster(int clusterId, const QString &newLabel);
+    Q_INVOKABLE void mergeClusters(int srcClusterId, int dstClusterId);
+    Q_INVOKABLE void exportClusterPlaylist(int clusterId, bool launchPlayer = false);
+    Q_INVOKABLE void exportSearchPlaylist(bool launchPlayer = false);
+    Q_INVOKABLE void exportClusterSymlinks(int clusterId);
+    Q_INVOKABLE void exportSelectionSymlinks(const QString &folderName);
+
+    // Near-duplicate scanner
+    Q_INVOKABLE void scanDuplicates(double minSimilarity = 0.94);
+    Q_INVOKABLE void clearDuplicates();
 
     Q_INVOKABLE void toggleSelection(int index);
     Q_INVOKABLE void clearSelection();
@@ -231,6 +262,8 @@ public:
 signals:
     void engineChanged();
     void libraryChanged();
+    void librariesChanged();
+    void autoWatchChanged();
     void searchResultsChanged();
     void embeddingModeChanged();
     void layoutModeChanged();
@@ -242,6 +275,7 @@ signals:
     void activeClusterChanged();
     void selectionChanged();
     void planChanged();
+    void duplicatesChanged();
     void historyChanged();
     void statusBannerChanged();
     void llmConfigChanged();
@@ -255,6 +289,8 @@ private:
     void rebuildClustersFallback();
     void recomputeSearchScores();
     void refreshHoveredInfo();
+    void syncDirectoryWatcher();
+    void recomputeClusterBoundsFromItems();
     void setBanner(const QString &text, bool isError = false);
 
     QString m_dbPath;
@@ -283,17 +319,26 @@ private:
     int m_matchingCount = 0;
 
     QString m_searchQuery;
+    QString m_similarSourceLabel;
+    int64_t m_similarSourceId = -1;
     std::vector<float> m_lastQueryEmbed;
+    std::vector<float> m_negativeQueryEmbed;
+    QStringList m_positiveTerms;
+    QStringList m_negativeTerms;
     double m_searchThreshold = 0.28;
     double m_lastQueryMs = 0.0;
 
     QString m_embeddingMode = "combined";
-    QString m_projectionMode = "umap"; // "umap" or "axes"
+    QString m_projectionMode = "umap"; // "umap", "axes", or "guided"
     QString m_axisXExpr = "Length";
     QString m_axisYExpr = "comedic";
     QString m_axisZExpr = "calm";
+    QString m_guidedTopic;
     QVariantMap m_axisMeta;
     bool m_transcribeSpeech = true; // Whisper on by default
+    bool m_autoWatchEnabled = true;
+    QFileSystemWatcher m_fsWatcher;
+    QTimer m_watchDebounce;
 
     bool m_indexing = false;
     int m_indexCurrent = 0;
@@ -321,6 +366,7 @@ private:
 
     QSet<int64_t> m_selectedIds;
     nebula::MovePlan m_plan;
+    std::vector<nebula::DuplicatePair> m_duplicates;
 
     QString m_statusBanner;
     bool m_statusIsError = false;

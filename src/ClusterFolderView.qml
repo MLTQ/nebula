@@ -15,8 +15,15 @@ Rectangle {
     z: 35
 
     property bool gridView: true
+    property bool renaming: false
+    property bool hasTextFocus: renameField.activeFocus
     property var clusterInfo: backend.activeClusterInfo
     property var members: backend.activeClusterMembers
+
+    onVisibleChanged: {
+        if (!visible)
+            renaming = false
+    }
 
     Material.theme: Material.Dark
     Material.accent: theme.accent
@@ -69,13 +76,62 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 1
-                        Text {
-                            text: (folderOverlay.clusterInfo && folderOverlay.clusterInfo.label) || qsTr("Cluster Folder")
-                            color: "#f8fafc"
-                            font.pixelSize: 16
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
+                        RowLayout {
                             Layout.fillWidth: true
+                            spacing: 6
+                            Text {
+                                visible: !folderOverlay.renaming
+                                text: ((folderOverlay.clusterInfo && folderOverlay.clusterInfo.label) || qsTr("Cluster Folder"))
+                                      + ((folderOverlay.clusterInfo && folderOverlay.clusterInfo.locked) ? " 🔒" : "")
+                                color: "#f8fafc"
+                                font.pixelSize: 16
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                                Layout.maximumWidth: 320
+                            }
+                            TextField {
+                                id: renameField
+                                visible: folderOverlay.renaming
+                                Layout.preferredWidth: 220
+                                Layout.preferredHeight: 30
+                                font.pixelSize: 13
+                                text: (folderOverlay.clusterInfo && folderOverlay.clusterInfo.label) || ""
+                                Keys.onReturnPressed: {
+                                    if (text.trim().length > 0)
+                                        backend.renameCluster(backend.activeClusterId, text)
+                                    folderOverlay.renaming = false
+                                }
+                                Keys.onEscapePressed: folderOverlay.renaming = false
+                            }
+                            Rectangle {
+                                height: 22
+                                width: renLbl.implicitWidth + 10
+                                radius: 4
+                                color: Qt.rgba(1, 1, 1, 0.08)
+                                Text {
+                                    id: renLbl
+                                    anchors.centerIn: parent
+                                    text: folderOverlay.renaming ? qsTr("Save") : qsTr("Rename")
+                                    color: "#cbd5e1"
+                                    font.pixelSize: 10
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (folderOverlay.renaming) {
+                                            if (renameField.text.trim().length > 0)
+                                                backend.renameCluster(backend.activeClusterId, renameField.text)
+                                            folderOverlay.renaming = false
+                                        } else {
+                                            renameField.text = (folderOverlay.clusterInfo && folderOverlay.clusterInfo.label) || ""
+                                            folderOverlay.renaming = true
+                                            renameField.forceActiveFocus()
+                                            renameField.selectAll()
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Text {
                             color: "#8f9bb3"
@@ -89,6 +145,50 @@ Rectangle {
                                     : ""
                                 return qsTr("%n videos", "", cnt) + "  ·  " + qsTr("GMM + AIC (K=%1, AIC=%2)").arg(k).arg(aic)
                             }
+                        }
+                    }
+
+                    // Export .m3u playlist & launch in mpv
+                    Rectangle {
+                        height: 30
+                        width: m3uBtnTxt.implicitWidth + 14
+                        radius: Math.min(4, theme.radius)
+                        color: Qt.rgba(1, 1, 1, 0.08)
+                        border.color: Qt.rgba(1, 1, 1, 0.14)
+                        border.width: 1
+                        Text {
+                            id: m3uBtnTxt
+                            anchors.centerIn: parent
+                            text: qsTr("Play .m3u")
+                            color: "#e2e8f0"
+                            font.pixelSize: 11
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.exportClusterPlaylist(backend.activeClusterId, true)
+                        }
+                    }
+
+                    // Export zero-copy symlink folder
+                    Rectangle {
+                        height: 30
+                        width: symBtnTxt.implicitWidth + 14
+                        radius: Math.min(4, theme.radius)
+                        color: Qt.rgba(1, 1, 1, 0.08)
+                        border.color: Qt.rgba(1, 1, 1, 0.14)
+                        border.width: 1
+                        Text {
+                            id: symBtnTxt
+                            anchors.centerIn: parent
+                            text: qsTr("Symlinks")
+                            color: "#e2e8f0"
+                            font.pixelSize: 11
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.exportClusterSymlinks(backend.activeClusterId)
                         }
                     }
 
@@ -343,6 +443,28 @@ Rectangle {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: backend.inspectVideoSnakeById(modelData.mediaId)
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 22
+                                        width: simLbl.implicitWidth + 12
+                                        radius: Math.min(3, theme.radius)
+                                        color: Qt.rgba(1, 1, 1, 0.07)
+                                        Text {
+                                            id: simLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("Similar")
+                                            color: "#cbd5e1"
+                                            font.pixelSize: 10
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                backend.closeClusterFolder()
+                                                backend.findSimilarToMedia(modelData.index)
+                                            }
                                         }
                                     }
                                 }

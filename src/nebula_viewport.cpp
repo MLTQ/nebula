@@ -77,6 +77,7 @@ public:
     ~NebulaRenderer() override {
         if (m_texArray) glDeleteTextures(1, &m_texArray);
         if (m_snakeTexArray) glDeleteTextures(1, &m_snakeTexArray);
+        if (m_hoverFlipTexArray) glDeleteTextures(1, &m_hoverFlipTexArray);
     }
 
     QOpenGLFramebufferObject *createFramebufferObject(const QSize &size) override {
@@ -107,9 +108,12 @@ public:
         m_hoveredIndex = vp->hoveredIndex();
         m_hoveredSectionIndex = vp->hoveredSectionIndex();
         m_prevHoveredIndex = vp->prevHoveredIndex();
+        m_highlightedClusterId = vp->highlightedClusterId();
         m_hoverAnim = vp->hoverAnim();
         m_prevHoverAnim = vp->prevHoverAnim();
         m_snakeUnfurl = vp->snakeUnfurlAnim();
+        m_hoverFlipFrameIdx = vp->hoverFlipFrameIndex();
+        m_hoverScrubPos = vp->hoverScrubPos();
 
         if (vp->thumbnailVersion() != m_uploadedThumbVersion) {
             m_pendingThumbs = vp->pendingThumbnails();
@@ -120,6 +124,11 @@ public:
             m_pendingSnakeThumbs = vp->pendingSnakeThumbnails();
             m_uploadedSnakeThumbVersion = vp->snakeThumbVersion();
             m_snakeThumbsDirty = true;
+        }
+        if (vp->hoverFlipVersion() != m_uploadedHoverFlipVersion) {
+            m_pendingHoverFlip = vp->pendingHoverFlipFrames();
+            m_uploadedHoverFlipVersion = vp->hoverFlipVersion();
+            m_hoverFlipDirty = true;
         }
     }
 
@@ -136,6 +145,15 @@ public:
         if (m_snakeThumbsDirty) {
             uploadTextureArray(m_snakeTexArray, m_pendingSnakeThumbs);
             m_snakeThumbsDirty = false;
+        }
+        if (m_hoverFlipDirty) {
+            if (!m_pendingHoverFlip.empty()) {
+                m_hoverFlipCount = static_cast<int>(m_pendingHoverFlip.size());
+                uploadTextureArray(m_hoverFlipTexArray, m_pendingHoverFlip);
+            } else {
+                m_hoverFlipCount = 0;
+            }
+            m_hoverFlipDirty = false;
         }
 
         const QSize sz = framebufferObject()->size();
@@ -289,13 +307,16 @@ public:
             for (const auto &cb : m_clusterBubbles)
                 countByCluster.insert(cb.clusterId, std::max(1, cb.memberCount));
 
-            // Soft central nebula core per cluster
+            // Soft central nebula core per cluster (brightens dramatically when hovering that cluster pill!)
             for (const auto &cb : m_clusterBubbles) {
                 QColor c = clusterPaletteColor(cb.clusterId);
-                float coreR = std::clamp(cb.radius * 1.12f, 0.30f, 0.90f);
-                drawPuff(cb.center, coreR, c, 0.21f);
+                float boost = (m_highlightedClusterId < 0)
+                    ? 1.0f
+                    : (cb.clusterId == m_highlightedClusterId ? 1.85f : 0.20f);
+                float coreR = std::clamp(cb.radius * (cb.clusterId == m_highlightedClusterId ? 1.24f : 1.12f), 0.30f, 0.96f);
+                drawPuff(cb.center, coreR, c, std::min(0.42f, 0.21f * boost));
                 // Inner warm halo
-                drawPuff(cb.center, coreR * 0.55f, c, 0.14f);
+                drawPuff(cb.center, coreR * 0.55f, c, std::min(0.32f, 0.14f * boost));
             }
 
             // Soft member-hugging puffs so elongated / crescent clusters wrap organically!
@@ -304,8 +325,11 @@ public:
                     continue;
                 int mCnt = countByCluster.value(node.clusterId, 1);
                 QColor c = clusterPaletteColor(node.clusterId);
+                float boost = (m_highlightedClusterId < 0)
+                    ? 1.0f
+                    : (node.clusterId == m_highlightedClusterId ? 1.75f : 0.18f);
                 float puffR = std::clamp(0.17f + 0.15f / std::sqrt(float(mCnt)), 0.17f, 0.34f);
-                float puffA = std::clamp(0.26f / std::sqrt(float(mCnt)), 0.042f, 0.13f);
+                float puffA = std::clamp(0.26f / std::sqrt(float(mCnt)) * boost, 0.015f, 0.22f);
                 drawPuff(node.pos, puffR, c, puffA);
             }
 
@@ -369,6 +393,7 @@ public:
                 m_cardProg.setUniformValue("uBorderColor", QVector4D(border.redF(), border.greenF(), border.blueF(), border.alphaF()));
                 m_cardProg.setUniformValue("uBorderWidth", borderWidth);
                 m_cardProg.setUniformValue("uGlow", glow);
+                m_cardProg.setUniformValue("uScrubPos", -1.0f);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             };
 
@@ -382,7 +407,30 @@ public:
 
             if (!snakeActive && m_hoveredIndex >= 0 && m_hoveredIndex < static_cast<int>(m_nodes.size())) {
                 glDisable(GL_DEPTH_TEST);
-                drawNode(m_hoveredIndex, 1.0f + 1.85f * m_hoverAnim, true, true);
+                const bool useFlipbook = (m_hoverFlipTexArray != 0 && m_hoverFlipCount >= 2 &&
+                                          m_hoverFlipFrameIdx >= 0 && m_hoverFlipFrameIdx < m_hoverFlipCount);
+                if (useFlipbook) {
+                    // Swap to the hovered video's cached 4D-snake section frames for live flipbook/scrub preview!
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, m_hoverFlipTexArray);
+                    const auto &n = m_nodes[m_hoveredIndex];
+                    float baseScale = (m_hoveredIndex < static_cast<int>(m_curScale.size())) ? m_curScale[m_hoveredIndex] : n.targetScale;
+                    float densityScale = (m_nodes.size() > 80) ? 0.068f : (m_nodes.size() > 25 ? 0.085f : 0.105f);
+                    float h = densityScale * baseScale * (1.0f + 1.85f * m_hoverAnim);
+                    float w = h * n.aspect;
+                    m_cardProg.setUniformValue("uCenter", n.pos);
+                    m_cardProg.setUniformValue("uHalfSize", QVector2D(w, h));
+                    m_cardProg.setUniformValue("uLayer", float(m_hoverFlipFrameIdx));
+                    m_cardProg.setUniformValue("uSaturation", 1.0f);
+                    m_cardProg.setUniformValue("uOpacity", 1.0f);
+                    m_cardProg.setUniformValue("uBorderColor", QVector4D(m_accent.redF(), m_accent.greenF(), m_accent.blueF(), 1.0f));
+                    m_cardProg.setUniformValue("uBorderWidth", 0.045f);
+                    m_cardProg.setUniformValue("uGlow", 0.65f);
+                    m_cardProg.setUniformValue("uScrubPos", m_hoverScrubPos);
+                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, m_texArray);
+                } else {
+                    drawNode(m_hoveredIndex, 1.0f + 1.85f * m_hoverAnim, true, true);
+                }
                 glEnable(GL_DEPTH_TEST);
             }
 
@@ -426,6 +474,7 @@ public:
                 m_cardProg.setUniformValue("uBorderColor", QVector4D(border.redF(), border.greenF(), border.blueF(), 1.0f));
                 m_cardProg.setUniformValue("uBorderWidth", isHovered ? 0.052f : 0.042f);
                 m_cardProg.setUniformValue("uGlow", isHovered ? 0.70f : 0.35f);
+                m_cardProg.setUniformValue("uScrubPos", -1.0f);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             };
 
@@ -515,6 +564,7 @@ private:
             uniform vec4 uBorderColor;
             uniform float uBorderWidth;
             uniform float uGlow;
+            uniform float uScrubPos;
             out vec4 fragColor;
 
             float roundedBoxSdf(vec2 p, vec2 b, float r) {
@@ -531,6 +581,12 @@ private:
                 vec3 grey = vec3(luma * 0.72);
                 vec3 col = mix(grey, rgb, clamp(uSaturation, 0.0, 1.0));
                 col *= mix(0.88, 1.0, smoothstep(0.0, 0.25, 1.0 - vUv.y));
+
+                // Live hover flipbook scrub bar along the bottom edge of the hovered card
+                if (uScrubPos >= 0.0 && vUv.y > 0.92 && vUv.y < 0.97 && vUv.x > 0.03 && vUv.x < 0.97) {
+                    float trackNorm = (vUv.x - 0.03) / 0.94;
+                    col = (trackNorm <= uScrubPos) ? uBorderColor.rgb : mix(col, vec3(0.05), 0.65);
+                }
 
                 float aa = max(fwidth(d), 0.008);
                 float outerAlpha = 1.0 - smoothstep(-aa, aa, d);
@@ -688,6 +744,8 @@ private:
     QOpenGLBuffer m_quadVbo, m_gridVbo, m_dynLineVbo;
     GLuint m_texArray = 0;
     GLuint m_snakeTexArray = 0;
+    GLuint m_hoverFlipTexArray = 0;
+    int m_hoverFlipCount = 0;
     int m_gridVertexCount = 0;
 
     std::vector<ViewportNode> m_nodes;
@@ -695,11 +753,13 @@ private:
     std::vector<AmbientSnakePath> m_ambientSnakes;
     std::vector<ClusterBubble> m_clusterBubbles;
     std::vector<float> m_curSat, m_curOpacity, m_curScale;
-    std::vector<QImage> m_pendingThumbs, m_pendingSnakeThumbs;
+    std::vector<QImage> m_pendingThumbs, m_pendingSnakeThumbs, m_pendingHoverFlip;
     uint64_t m_uploadedThumbVersion = 0;
     uint64_t m_uploadedSnakeThumbVersion = 0;
+    uint64_t m_uploadedHoverFlipVersion = 0;
     bool m_thumbsDirty = false;
     bool m_snakeThumbsDirty = false;
+    bool m_hoverFlipDirty = false;
 
     QColor m_accent = QColor("#FFD60A");
     bool m_showClusterColors = true;
@@ -709,6 +769,9 @@ private:
     float m_yaw = 0.55f, m_pitch = 0.34f, m_dist = 2.85f;
     QVector3D m_target;
     int m_hoveredIndex = -1, m_hoveredSectionIndex = -1, m_prevHoveredIndex = -1;
+    int m_highlightedClusterId = -1;
+    int m_hoverFlipFrameIdx = -1;
+    float m_hoverScrubPos = -1.0f;
     float m_hoverAnim = 0.0f, m_prevHoverAnim = 0.0f, m_snakeUnfurl = 1.0f;
 };
 
@@ -804,6 +867,15 @@ void NebulaViewport::setShowAllSnakes(bool v) {
     }
 }
 
+void NebulaViewport::setHighlightedClusterId(int id) {
+    if (m_highlightedClusterId == id)
+        return;
+    m_highlightedClusterId = id;
+    emit highlightedClusterIdChanged();
+    syncHighlightsFromBackend();
+    update();
+}
+
 void NebulaViewport::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
     QQuickFramebufferObject::geometryChange(newGeometry, oldGeometry);
     updateClusterBadges();
@@ -834,6 +906,45 @@ void NebulaViewport::focusMatches() {
     } else {
         resetCamera();
     }
+}
+
+void NebulaViewport::focusNode(int index) {
+    if (index < 0 || index >= static_cast<int>(m_nodes.size()))
+        return;
+    m_targetFocus = m_nodes[index].targetPos;
+    m_targetDist = 1.35f;
+    startAnim();
+}
+
+void NebulaViewport::loadHoverFlipbookForNode(int index) {
+    m_hoverFlipFrames.clear();
+    m_hoverFlipFrameCount = 0;
+    m_hoverFlipFrameIdx = -1;
+    m_hoverFlipPhase = 0.0f;
+    m_hoverScrubPos = -1.0f;
+    m_hoverManualScrub = false;
+
+    if (!m_backend || index < 0 || index >= static_cast<int>(m_backend->items().size())) {
+        ++m_hoverFlipVersion;
+        return;
+    }
+    const auto &secs = m_backend->items()[index].sections;
+    if (secs.size() < 2) {
+        ++m_hoverFlipVersion;
+        return;
+    }
+    m_hoverFlipFrames.reserve(secs.size());
+    for (const auto &s : secs) {
+        QImage img;
+        if (!s.thumbnailJpg.isEmpty() && img.loadFromData(s.thumbnailJpg))
+            m_hoverFlipFrames.push_back(std::move(img));
+    }
+    m_hoverFlipFrameCount = static_cast<int>(m_hoverFlipFrames.size());
+    if (m_hoverFlipFrameCount >= 2) {
+        m_hoverFlipFrameIdx = 0;
+        m_hoverScrubPos = 0.0f;
+    }
+    ++m_hoverFlipVersion;
 }
 
 void NebulaViewport::focusSnake() {
@@ -1052,6 +1163,16 @@ void NebulaViewport::syncHighlightsFromBackend() {
                 n.targetOpacity = 0.24f;
                 n.targetScale = 0.78f;
             }
+        } else if (m_highlightedClusterId >= 0) {
+            if (n.clusterId == m_highlightedClusterId) {
+                n.targetSaturation = 1.0f;
+                n.targetOpacity = 1.0f;
+                n.targetScale = 1.15f;
+            } else {
+                n.targetSaturation = 0.16f;
+                n.targetOpacity = 0.24f;
+                n.targetScale = 0.80f;
+            }
         } else {
             n.targetSaturation = 1.0f;
             n.targetOpacity = n.isSelected ? 1.0f : 0.95f;
@@ -1098,6 +1219,20 @@ void NebulaViewport::tickAnimation() {
         m_prevHoveredIndex = -1;
     if (!m_snakeNodes.empty())
         smooth(m_snakeUnfurl, 1.0f, 0.22f);
+
+    // Live hover flipbook preview cycling (~2.4 fps) using cached 4D-snake frames!
+    if (m_hoveredIndex >= 0 && m_snakeNodes.empty() && m_hoverFlipFrameCount >= 2) {
+        active = true;
+        if (!m_hoverManualScrub && m_hoverAnim > 0.35f) {
+            m_hoverFlipPhase += 0.016f * 2.4f;
+            if (m_hoverFlipPhase >= float(m_hoverFlipFrameCount))
+                m_hoverFlipPhase -= float(m_hoverFlipFrameCount);
+            m_hoverFlipFrameIdx = std::clamp(int(m_hoverFlipPhase), 0, m_hoverFlipFrameCount - 1);
+            m_hoverScrubPos = (m_hoverFlipFrameCount > 1)
+                ? float(m_hoverFlipFrameIdx) / float(m_hoverFlipFrameCount - 1)
+                : 0.0f;
+        }
+    }
 
     bool anyClusterMoved = false;
     for (size_t i = 0; i < m_nodes.size(); ++i) {
@@ -1288,7 +1423,7 @@ int NebulaViewport::pickSnakeSectionAt(const QPointF &pos, QPointF *outScreenCen
     return bestIdx;
 }
 
-int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) const {
+int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter, QRectF *outScreenRect) const {
     if (m_nodes.empty() || width() <= 1.0 || height() <= 1.0)
         return -1;
 
@@ -1302,6 +1437,7 @@ int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) con
     int bestIdx = -1;
     float bestDepth = 1e9f;
     QPointF bestScreen;
+    QRectF bestRect;
 
     auto project = [&](const QVector3D &p, float &outZ) -> QPointF {
         QVector4D clip = vp * QVector4D(p, 1.0f);
@@ -1335,12 +1471,15 @@ int NebulaViewport::pickNodeAt(const QPointF &pos, QPointF *outScreenCenter) con
                 bestDepth = effZ;
                 bestIdx = i;
                 bestScreen = center;
+                bestRect = QRectF(center.x() - halfW, center.y() - halfH, halfW * 2.0, halfH * 2.0);
             }
         }
     }
 
     if (outScreenCenter && bestIdx >= 0)
         *outScreenCenter = bestScreen;
+    if (outScreenRect && bestIdx >= 0)
+        *outScreenRect = bestRect;
     return bestIdx;
 }
 
@@ -1386,7 +1525,8 @@ void NebulaViewport::hoverMoveEvent(QHoverEvent *event) {
         return;
     }
 
-    int idx = pickNodeAt(pos, &screenCenter);
+    QRectF screenRect;
+    int idx = pickNodeAt(pos, &screenCenter, &screenRect);
     if (idx != m_hoveredIndex) {
         if (m_hoveredIndex >= 0) {
             m_prevHoveredIndex = m_hoveredIndex;
@@ -1395,15 +1535,27 @@ void NebulaViewport::hoverMoveEvent(QHoverEvent *event) {
         m_hoveredIndex = idx;
         m_hoveredSectionIndex = -1;
         m_hoverAnim = 0.0f;
+        m_hoverCardRect = screenRect;
         m_hoverScreenPos = idx >= 0 ? screenCenter : pos;
+        loadHoverFlipbookForNode(idx);
         setCursor(QCursor(idx >= 0 ? Qt::PointingHandCursor : Qt::OpenHandCursor));
         if (m_backend)
             m_backend->setHoveredIndex(idx);
         emit hoveredChanged();
         startAnim();
-    } else if (idx >= 0 && (screenCenter - m_hoverScreenPos).manhattanLength() > 2.0) {
-        m_hoverScreenPos = screenCenter;
-        emit hoveredChanged();
+    } else if (idx >= 0) {
+        if (screenRect.width() > 30.0 && m_hoverFlipFrameCount >= 2 && m_hoverAnim > 0.45f) {
+            // Scrub directly through cached frames as cursor moves horizontally across the enlarged card
+            float scrub = std::clamp(float((pos.x() - screenRect.left()) / screenRect.width()), 0.0f, 0.999f);
+            m_hoverManualScrub = true;
+            m_hoverScrubPos = scrub;
+            m_hoverFlipFrameIdx = std::clamp(int(scrub * m_hoverFlipFrameCount), 0, m_hoverFlipFrameCount - 1);
+            update();
+        }
+        if ((screenCenter - m_hoverScreenPos).manhattanLength() > 2.0) {
+            m_hoverScreenPos = screenCenter;
+            emit hoveredChanged();
+        }
     }
 }
 
@@ -1414,6 +1566,10 @@ void NebulaViewport::hoverLeaveEvent(QHoverEvent *) {
         m_hoveredIndex = -1;
         m_hoveredSectionIndex = -1;
         m_hoverAnim = 0.0f;
+        m_hoverFlipFrameCount = 0;
+        m_hoverFlipFrameIdx = -1;
+        m_hoverScrubPos = -1.0f;
+        m_hoverManualScrub = false;
         if (m_backend) {
             m_backend->setHoveredIndex(-1);
             m_backend->setHoveredSectionIndex(-1);
@@ -1507,6 +1663,11 @@ void NebulaViewport::mouseReleaseEvent(QMouseEvent *event) {
                     // Single-click in Explorer mode blows the video up into its 4D Snake!
                     m_backend->inspectVideoSnake(idx);
             }
+        }
+    } else if (!m_dragged && event->button() == Qt::RightButton && m_snakeNodes.empty()) {
+        int idx = pickNodeAt(event->position());
+        if (idx >= 0) {
+            emit nodeRightClicked(idx, event->position().x(), event->position().y());
         }
     }
     m_dragButton = Qt::NoButton;

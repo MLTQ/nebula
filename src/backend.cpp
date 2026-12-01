@@ -1,9 +1,11 @@
 #include "backend.h"
 #include "portalfilepicker.h"
+#include "umap_cuda.h"
 
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QProcess>
@@ -94,12 +96,38 @@ Backend::Backend(const QString &dbPath, const QString &modelDir, FilePicker *pic
         m_axisXExpr = m_store.getSetting("axis_x_expr", "Length");
         m_axisYExpr = m_store.getSetting("axis_y_expr", "comedic");
         m_axisZExpr = m_store.getSetting("axis_z_expr", "calm");
+        m_autoWatchEnabled = (m_store.getSetting("auto_watch_enabled", "1") != "0");
 
         const QString savedRoot = m_store.getSetting("last_root_dir");
-        if (!savedRoot.isEmpty() && QFileInfo::exists(savedRoot) && QFileInfo(savedRoot).isDir())
+        if (!savedRoot.isEmpty() && QFileInfo::exists(savedRoot) && QFileInfo(savedRoot).isDir()) {
             m_rootDir = QDir::cleanPath(savedRoot);
+        } else {
+            const auto existingLibs = m_store.listLibraries();
+            for (const auto &li : existingLibs) {
+                if (QFileInfo::exists(li.rootDir) && QFileInfo(li.rootDir).isDir()) {
+                    m_rootDir = QDir::cleanPath(li.rootDir);
+                    break;
+                }
+            }
+        }
         reloadLibraryFromStore();
     }
+
+    m_watchDebounce.setSingleShot(true);
+    m_watchDebounce.setInterval(2500);
+    connect(&m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
+        if (m_autoWatchEnabled && !m_indexing && !m_rootDir.isEmpty())
+            m_watchDebounce.start();
+    });
+    connect(&m_watchDebounce, &QTimer::timeout, this, [this]() {
+        if (!m_autoWatchEnabled || m_indexing || m_rootDir.isEmpty())
+            return;
+        if (m_modelReady) {
+            setBanner(tr("Folder changed — syncing new/removed media..."), false);
+            startIndexing(false);
+        }
+    });
+    syncDirectoryWatcher();
 }
 
 Backend::~Backend() {
@@ -236,6 +264,11 @@ void Backend::openDirectory(const QString &dirPath, bool startIndexIfEmpty) {
     }
     m_rootDir = QDir::cleanPath(fi.absoluteFilePath());
     m_store.setSetting("last_root_dir", m_rootDir);
+    m_store.registerLibrary(m_rootDir);
+    m_projectionMode = QStringLiteral("umap");
+    m_axisMeta.clear();
+    m_guidedTopic.clear();
+    m_duplicates.clear();
     m_selectedIds.clear();
     m_inspectedIndex = -1;
     m_activeClusterId = -1;
@@ -244,9 +277,111 @@ void Backend::openDirectory(const QString &dirPath, bool startIndexIfEmpty) {
     emit snakeChanged();
     emit activeClusterChanged();
     emit planChanged();
+    emit duplicatesChanged();
+    emit librariesChanged();
+    emit layoutModeChanged();
     reloadLibraryFromStore();
+    syncDirectoryWatcher();
     if (startIndexIfEmpty && m_items.empty())
         startIndexing(false);
+}
+
+QVariantList Backend::libraries() const {
+    QVariantList list;
+    const auto libs = m_store.listLibraries();
+    list.reserve(static_cast<int>(libs.size()));
+    for (const auto &li : libs) {
+        QVariantMap row;
+        row["rootDir"] = li.rootDir;
+        row["name"] = li.name;
+        row["itemCount"] = li.itemCount;
+        row["lastOpened"] = li.lastOpened;
+        row["active"] = (QDir::cleanPath(li.rootDir) == QDir::cleanPath(m_rootDir));
+        list.append(row);
+    }
+    return list;
+}
+
+void Backend::switchLibrary(const QString &rootDir) {
+    if (m_indexing) {
+        setBanner(tr("Cancel indexing before switching libraries."), false);
+        return;
+    }
+    if (QDir::cleanPath(rootDir) == QDir::cleanPath(m_rootDir))
+        return;
+    openDirectory(rootDir, false);
+}
+
+void Backend::removeLibrary(const QString &rootDir) {
+    if (m_indexing) {
+        setBanner(tr("Cancel indexing before removing a library."), false);
+        return;
+    }
+    const QString clean = QDir::cleanPath(rootDir);
+    if (!m_store.removeLibrary(clean))
+        return;
+
+    if (clean == QDir::cleanPath(m_rootDir)) {
+        auto remaining = m_store.listLibraries();
+        if (!remaining.empty() && QFileInfo::exists(remaining.front().rootDir)) {
+            openDirectory(remaining.front().rootDir, false);
+        } else {
+            m_rootDir.clear();
+            m_store.setSetting("last_root_dir", {});
+            m_items.clear();
+            m_clusters.clear();
+            m_duplicates.clear();
+            m_projectionMode = QStringLiteral("umap");
+            m_axisMeta.clear();
+            m_selectedIds.clear();
+            m_inspectedIndex = -1;
+            m_activeClusterId = -1;
+            m_plan = {};
+            syncDirectoryWatcher();
+            emit libraryChanged();
+            emit clustersChanged();
+            emit layoutModeChanged();
+            emit snakeChanged();
+            emit activeClusterChanged();
+            emit selectionChanged();
+            emit duplicatesChanged();
+            recomputeSearchScores();
+        }
+    }
+    emit librariesChanged();
+    setBanner(tr("Removed library cache for %1.").arg(QFileInfo(clean).fileName()), false);
+}
+
+void Backend::clearCurrentLibrary() {
+    if (m_rootDir.isEmpty()) {
+        clearCache();
+        return;
+    }
+    removeLibrary(m_rootDir);
+}
+
+void Backend::setAutoWatchEnabled(bool enabled) {
+    if (m_autoWatchEnabled == enabled)
+        return;
+    m_autoWatchEnabled = enabled;
+    m_store.setSetting("auto_watch_enabled", enabled ? "1" : "0");
+    syncDirectoryWatcher();
+    emit autoWatchChanged();
+}
+
+void Backend::syncDirectoryWatcher() {
+    const QStringList existing = m_fsWatcher.directories();
+    if (!existing.isEmpty())
+        m_fsWatcher.removePaths(existing);
+    if (!m_autoWatchEnabled || m_rootDir.isEmpty() || !QFileInfo::exists(m_rootDir))
+        return;
+
+    QStringList dirs = {m_rootDir};
+    QDirIterator it(m_rootDir, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext() && dirs.size() < 64) {
+        dirs.append(it.next());
+    }
+    m_fsWatcher.addPaths(dirs);
 }
 
 void Backend::startIndexing(bool forceReindex) {
@@ -681,9 +816,124 @@ void Backend::applyCustomAxes(const QString &xExpr, const QString &yExpr, const 
 
     emit layoutModeChanged();
     emit libraryChanged();
+    emit librariesChanged();
     emit clustersChanged();
     emit snakeChanged();
     setBanner(tr("3D Axes: X = %1 · Y = %2 · Z = %3").arg(rx.title, ry.title, rz.title), false);
+}
+
+void Backend::recomputeClusterBoundsFromItems() {
+    for (auto &ci : m_clusters) {
+        ci.centerX = ci.centerY = ci.centerZ = 0.0f;
+        ci.memberCount = 0;
+        ci.radius = 0.16f;
+    }
+    for (const auto &it : m_items) {
+        for (auto &ci : m_clusters) {
+            if (ci.clusterId == it.clusterId) {
+                ci.centerX += it.posX;
+                ci.centerY += it.posY;
+                ci.centerZ += it.posZ;
+                ci.memberCount++;
+                break;
+            }
+        }
+    }
+    for (auto &ci : m_clusters) {
+        if (ci.memberCount > 0) {
+            ci.centerX /= float(ci.memberCount);
+            ci.centerY /= float(ci.memberCount);
+            ci.centerZ /= float(ci.memberCount);
+        }
+    }
+    for (const auto &it : m_items) {
+        for (auto &ci : m_clusters) {
+            if (ci.clusterId == it.clusterId) {
+                float dx = it.posX - ci.centerX;
+                float dy = it.posY - ci.centerY;
+                float dz = it.posZ - ci.centerZ;
+                ci.radius = std::max(ci.radius, std::sqrt(dx * dx + dy * dy + dz * dz) + 0.14f);
+                break;
+            }
+        }
+    }
+}
+
+void Backend::applyGuidedUmap(const QString &topicExpr) {
+    if (m_items.size() < 3) {
+        setBanner(tr("Need at least 3 indexed items for Guided UMAP."), false);
+        return;
+    }
+    const QString topic = topicExpr.trimmed();
+    if (topic.isEmpty()) {
+        useUmapProjection();
+        return;
+    }
+    if (!m_modelReady) {
+        setBanner(tr("Clipstral model is still loading—Guided UMAP needs the GPU encoder."), false);
+        return;
+    }
+
+    constexpr int D = nebula::ClipstralEngine::kEmbedDim;
+    const auto topicEmb = m_engine.encodeText(m_tokenizer.encode(topic));
+    if (topicEmb.size() != D)
+        return;
+
+    const int n = static_cast<int>(m_items.size());
+    std::vector<float> steered(static_cast<size_t>(n) * D, 0.0f);
+    std::vector<float> origFlat(static_cast<size_t>(n) * D, 0.0f);
+
+    // Steer each item's embedding toward the chosen topic lens while preserving local neighborhood structure:
+    // v'_i = normalize(0.70 * v_i + 0.65 * (v_i · topic) * topic)
+    for (int i = 0; i < n; ++i) {
+        const auto &src = m_items[i].combinedEmbed.size() == D ? m_items[i].combinedEmbed : m_items[i].visualEmbed;
+        if (src.size() != D)
+            continue;
+        std::copy(src.begin(), src.end(), &origFlat[static_cast<size_t>(i) * D]);
+        float aff = dotProduct(src, topicEmb);
+        double normSq = 0.0;
+        float *dst = &steered[static_cast<size_t>(i) * D];
+        for (int d = 0; d < D; ++d) {
+            float val = 0.70f * src[d] + 0.95f * aff * topicEmb[d];
+            dst[d] = val;
+            normSq += double(val) * double(val);
+        }
+        float inv = 1.0f / float(std::sqrt(std::max(normSq, 1e-12)));
+        for (int d = 0; d < D; ++d)
+            dst[d] *= inv;
+    }
+
+    nebula::UmapParams up;
+    up.nNeighbors = std::clamp(std::min(12, n - 1), 2, 15);
+    up.epochs = (n < 200) ? 240 : 180;
+    auto coords = nebula::computeUmap3D(steered, n, D, up);
+
+    for (int i = 0; i < n; ++i) {
+        m_items[i].posX = coords[i][0];
+        m_items[i].posY = coords[i][1];
+        m_items[i].posZ = coords[i][2];
+        const int totalSec = static_cast<int>(m_items[i].sections.size());
+        const auto &pEmb = m_items[i].combinedEmbed.size() == D ? m_items[i].combinedEmbed : m_items[i].visualEmbed;
+        for (int s = 0; s < totalSec; ++s) {
+            const auto &sec = m_items[i].sections[s];
+            const auto &sEmb = sec.combinedEmbed.size() == D ? sec.combinedEmbed : sec.visualEmbed;
+            auto p3 = nebula::projectIntoUmap3D(sEmb, pEmb, coords[i], origFlat, coords, n, D, s, totalSec);
+            m_items[i].sections[s].posX = p3[0];
+            m_items[i].sections[s].posY = p3[1];
+            m_items[i].sections[s].posZ = p3[2];
+        }
+    }
+
+    recomputeClusterBoundsFromItems();
+    m_projectionMode = QStringLiteral("guided");
+    m_guidedTopic = topic;
+    m_axisMeta.clear();
+    emit layoutModeChanged();
+    emit libraryChanged();
+    emit librariesChanged();
+    emit clustersChanged();
+    emit snakeChanged();
+    setBanner(tr("Guided UMAP steered by lens: \"%1\"").arg(topic), false);
 }
 
 void Backend::clearCache() {
@@ -717,6 +967,7 @@ void Backend::clearCache() {
     m_matchingCount = 0;
 
     emit libraryChanged();
+    emit librariesChanged();
     emit clustersChanged();
     emit layoutModeChanged();
     emit snakeChanged();
@@ -913,28 +1164,199 @@ void Backend::cancelRelabeling() {
 
 void Backend::setSearchQuery(const QString &query) {
     m_searchQuery = query;
+    m_similarSourceLabel.clear();
+    m_similarSourceId = -1;
+    m_positiveTerms.clear();
+    m_negativeTerms.clear();
+    m_lastQueryEmbed.clear();
+    m_negativeQueryEmbed.clear();
+
     const QString trimmed = query.trimmed();
     if (trimmed.isEmpty()) {
-        m_lastQueryEmbed.clear();
         m_lastQueryMs = 0.0;
         recomputeSearchScores();
         return;
     }
 
+    // Parse boolean search syntax: supports `bigfoot -podcast`, `"pacific northwest" -studio`, `forest + thermal`
+    static const QRegularExpression tokRx(R"rx(([+-]?)(?:"([^"]+)"|(\S+)))rx");
+    auto it = tokRx.globalMatch(trimmed);
+    QStringList posParts, negParts;
+    while (it.hasNext()) {
+        auto m = it.next();
+        const QString sign = m.captured(1);
+        const QString term = (m.captured(2).isEmpty() ? m.captured(3) : m.captured(2)).trimmed();
+        if (term.isEmpty() || term == "+" || term == "-")
+            continue;
+        if (sign == "-") {
+            negParts.append(term);
+            m_negativeTerms.append(term.toLower());
+        } else {
+            posParts.append(term);
+            m_positiveTerms.append(term.toLower());
+        }
+    }
+
     if (m_modelReady) {
+        constexpr int D = nebula::ClipstralEngine::kEmbedDim;
         auto t0 = std::chrono::steady_clock::now();
-        m_lastQueryEmbed = m_engine.encodeText(m_tokenizer.encode(trimmed));
+
+        auto encodeAveraged = [&](const QStringList &parts) -> std::vector<float> {
+            if (parts.isEmpty())
+                return {};
+            // If all tokens are bare positive terms (normal phrase like "bigfoot in forest"), encode as one phrase!
+            if (parts.size() > 1 && !trimmed.contains('+') && negParts.isEmpty()) {
+                return m_engine.encodeText(m_tokenizer.encode(parts.join(' ')));
+            }
+            std::vector<float> acc(D, 0.0f);
+            int cnt = 0;
+            for (const QString &p : parts) {
+                auto e = m_engine.encodeText(m_tokenizer.encode(p));
+                if (e.size() == D) {
+                    for (int d = 0; d < D; ++d)
+                        acc[d] += e[d];
+                    ++cnt;
+                }
+            }
+            if (cnt == 0)
+                return {};
+            double norm = 0.0;
+            for (float v : acc)
+                norm += double(v) * double(v);
+            float inv = 1.0f / float(std::sqrt(std::max(norm, 1e-12)));
+            for (float &v : acc)
+                v *= inv;
+            return acc;
+        };
+
+        auto posEmb = encodeAveraged(posParts);
+        auto negEmb = encodeAveraged(negParts);
+        m_negativeQueryEmbed = negEmb;
+
+        if (!posEmb.empty() && !negEmb.empty()) {
+            // Vector arithmetic: steer away from excluded concept!
+            std::vector<float> steered(D, 0.0f);
+            double norm = 0.0;
+            for (int d = 0; d < D; ++d) {
+                steered[d] = posEmb[d] - 0.58f * negEmb[d];
+                norm += double(steered[d]) * double(steered[d]);
+            }
+            float inv = 1.0f / float(std::sqrt(std::max(norm, 1e-12)));
+            for (float &v : steered)
+                v *= inv;
+            m_lastQueryEmbed = std::move(steered);
+        } else {
+            m_lastQueryEmbed = std::move(posEmb);
+        }
+
         auto t1 = std::chrono::steady_clock::now();
         m_lastQueryMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     } else {
-        m_lastQueryEmbed.clear();
         m_lastQueryMs = 0.0;
     }
     recomputeSearchScores();
 }
 
+void Backend::findSimilarToMedia(int index) {
+    if (index < 0 || index >= static_cast<int>(m_items.size()))
+        return;
+    const auto &it = m_items[index];
+    const auto &emb = !it.combinedEmbed.empty() ? it.combinedEmbed : it.visualEmbed;
+    if (emb.size() != nebula::ClipstralEngine::kEmbedDim) {
+        setBanner(tr("Selected video has no embedding yet."), false);
+        return;
+    }
+    m_searchQuery = tr("similar:%1").arg(it.filename);
+    m_similarSourceLabel = tr("Similar to %1").arg(it.filename);
+    m_similarSourceId = it.id;
+    m_lastQueryEmbed = emb;
+    m_negativeQueryEmbed.clear();
+    m_positiveTerms.clear();
+    m_negativeTerms.clear();
+    m_lastQueryMs = 0.1;
+    // Use a slightly higher cutoff for video-to-video similarity (same modality)
+    if (m_searchThreshold < 0.45)
+        m_searchThreshold = 0.58;
+    recomputeSearchScores();
+    setBanner(tr("Showing videos most similar to %1").arg(it.filename), false);
+}
+
+void Backend::findSimilarToSection(int mediaIndex, int sectionIndex) {
+    if (mediaIndex < 0 || mediaIndex >= static_cast<int>(m_items.size()))
+        return;
+    const auto &it = m_items[mediaIndex];
+    if (sectionIndex < 0 || sectionIndex >= static_cast<int>(it.sections.size()))
+        return;
+    const auto &sec = it.sections[sectionIndex];
+    const auto &emb = !sec.combinedEmbed.empty() ? sec.combinedEmbed : sec.visualEmbed;
+    if (emb.size() != nebula::ClipstralEngine::kEmbedDim)
+        return;
+
+    m_inspectedIndex = -1;
+    emit snakeChanged();
+    m_searchQuery = tr("similar:%1@%2").arg(it.filename, formatDuration(sec.startSec));
+    m_similarSourceLabel = tr("Similar to %1 @ %2").arg(it.filename, formatDuration(sec.startSec));
+    m_similarSourceId = it.id;
+    m_lastQueryEmbed = emb;
+    m_negativeQueryEmbed.clear();
+    m_positiveTerms.clear();
+    m_negativeTerms.clear();
+    m_lastQueryMs = 0.1;
+    if (m_searchThreshold < 0.45)
+        m_searchThreshold = 0.55;
+    recomputeSearchScores();
+    setBanner(tr("Showing videos matching scene %1 of %2").arg(sectionIndex + 1).arg(it.filename), false);
+}
+
 void Backend::clearSearch() {
+    m_similarSourceLabel.clear();
+    m_similarSourceId = -1;
+    m_negativeQueryEmbed.clear();
+    m_positiveTerms.clear();
+    m_negativeTerms.clear();
+    if (m_searchThreshold > 0.45)
+        m_searchThreshold = 0.28;
     setSearchQuery({});
+}
+
+QVariantList Backend::searchMatches() const {
+    QVariantList list;
+    if (m_searchQuery.trimmed().isEmpty() && m_similarSourceLabel.isEmpty())
+        return list;
+
+    std::vector<int> indices;
+    indices.reserve(m_items.size());
+    for (int i = 0; i < static_cast<int>(m_items.size()); ++i) {
+        if (i < static_cast<int>(m_matchFlags.size()) && m_matchFlags[i])
+            indices.push_back(i);
+    }
+    std::sort(indices.begin(), indices.end(), [&](int a, int b) {
+        return m_matchScores[a] > m_matchScores[b];
+    });
+
+    const int limit = std::min<int>(static_cast<int>(indices.size()), 80);
+    list.reserve(limit);
+    for (int r = 0; r < limit; ++r) {
+        int i = indices[r];
+        const auto &it = m_items[i];
+        QVariantMap row;
+        row["index"] = i;
+        row["mediaId"] = static_cast<qint64>(it.id);
+        row["filename"] = it.filename;
+        row["score"] = double(m_matchScores[i]);
+        double ts = (i < static_cast<int>(m_matchTimestamps.size())) ? m_matchTimestamps[i] : -1.0;
+        row["timestampSec"] = ts;
+        row["timestamp"] = ts >= 0.0 ? formatDuration(ts) : QString();
+        QString snip = (i < static_cast<int>(m_matchSnippets.size())) ? m_matchSnippets[i] : QString();
+        if (snip.isEmpty())
+            snip = it.transcriptPreview;
+        row["snippet"] = snip.left(150);
+        row["clusterLabel"] = it.clusterLabel;
+        row["clusterColor"] = clusterHexColor(it.clusterId);
+        row["isSource"] = (it.id == m_similarSourceId);
+        list.append(row);
+    }
+    return list;
 }
 
 void Backend::setSearchThreshold(double threshold) {
@@ -978,14 +1400,16 @@ void Backend::recomputeSearchScores() {
     m_matchingCount = 0;
 
     const QString qTrim = m_searchQuery.trimmed();
-    if (qTrim.isEmpty()) {
+    const bool isSimilarMode = !m_similarSourceLabel.isEmpty();
+    if (qTrim.isEmpty() && !isSimilarMode) {
         emit searchResultsChanged();
         refreshHoveredInfo();
         return;
     }
 
-    const QString qLower = qTrim.toLower();
+    const QString qLower = m_positiveTerms.isEmpty() ? qTrim.toLower() : m_positiveTerms.join(' ');
     const bool hasEmbed = (m_lastQueryEmbed.size() == nebula::ClipstralEngine::kEmbedDim);
+    const bool hasNegEmbed = (m_negativeQueryEmbed.size() == nebula::ClipstralEngine::kEmbedDim);
 
     for (size_t i = 0; i < n; ++i) {
         const auto &it = m_items[i];
@@ -994,20 +1418,28 @@ void Backend::recomputeSearchScores() {
         double bestTs = -1.0;
 
         if (hasEmbed) {
-            auto calText = [](float raw) { return std::max(0.0f, (raw - 0.18f) / 0.82f); };
+            auto calText = [isSimilarMode](float raw) {
+                return isSimilarMode ? std::max(0.0f, raw) : std::max(0.0f, (raw - 0.18f) / 0.82f);
+            };
+            const float combBias = isSimilarMode ? 0.0f : 0.06f;
 
             if (!it.visualEmbed.empty())
                 bestScore = std::max(bestScore, dotProduct(m_lastQueryEmbed, it.visualEmbed));
             if (!it.textEmbed.empty())
                 bestScore = std::max(bestScore, calText(dotProduct(m_lastQueryEmbed, it.textEmbed)));
             if (!it.combinedEmbed.empty())
-                bestScore = std::max(bestScore, dotProduct(m_lastQueryEmbed, it.combinedEmbed) - 0.06f);
+                bestScore = std::max(bestScore, dotProduct(m_lastQueryEmbed, it.combinedEmbed) - combBias);
 
             float bestChunkScore = -1.0f;
             for (const auto &ch : it.chunks) {
                 float cs = calText(dotProduct(m_lastQueryEmbed, ch.embed));
-                if (ch.text.toLower().contains(qLower))
+                const QString chLow = ch.text.toLower();
+                if (!isSimilarMode && !qLower.isEmpty() && chLow.contains(qLower))
                     cs = std::max(cs + 0.16f, 0.48f);
+                for (const QString &nt : m_negativeTerms) {
+                    if (chLow.contains(nt))
+                        cs -= 0.25f;
+                }
                 if (cs > bestChunkScore) {
                     bestChunkScore = cs;
                     bestSnippet = ch.text;
@@ -1021,7 +1453,7 @@ void Backend::recomputeSearchScores() {
             for (const auto &sec : it.sections) {
                 float ss = std::max(
                     dotProduct(m_lastQueryEmbed, sec.visualEmbed),
-                    dotProduct(m_lastQueryEmbed, sec.combinedEmbed) - 0.06f);
+                    dotProduct(m_lastQueryEmbed, sec.combinedEmbed) - combBias);
                 if (ss > bestScore) {
                     bestScore = ss;
                     if (bestTs < 0.0) {
@@ -1030,11 +1462,34 @@ void Backend::recomputeSearchScores() {
                     }
                 }
             }
-        } else {
-            if (it.filename.toLower().contains(qLower))
+
+            // Explicit semantic penalty for excluded concepts (`bigfoot -podcast`)
+            if (hasNegEmbed) {
+                float negSim = 0.0f;
+                if (!it.visualEmbed.empty())
+                    negSim = std::max(negSim, dotProduct(m_negativeQueryEmbed, it.visualEmbed));
+                if (!it.textEmbed.empty())
+                    negSim = std::max(negSim, calText(dotProduct(m_negativeQueryEmbed, it.textEmbed)));
+                if (negSim > 0.20f)
+                    bestScore -= (negSim - 0.16f) * 0.65f;
+            }
+        } else if (!isSimilarMode) {
+            const QString fnLow = it.filename.toLower();
+            bool posHit = m_positiveTerms.isEmpty() ? fnLow.contains(qLower) : false;
+            for (const QString &pt : m_positiveTerms) {
+                if (fnLow.contains(pt))
+                    posHit = true;
+            }
+            if (posHit)
                 bestScore = 0.55f;
             for (const auto &ch : it.chunks) {
-                if (ch.text.toLower().contains(qLower)) {
+                const QString chLow = ch.text.toLower();
+                bool chunkPos = m_positiveTerms.isEmpty() ? chLow.contains(qLower) : false;
+                for (const QString &pt : m_positiveTerms) {
+                    if (chLow.contains(pt))
+                        chunkPos = true;
+                }
+                if (chunkPos) {
                     bestScore = 0.65f;
                     bestSnippet = ch.text;
                     bestTs = ch.startSec;
@@ -1043,8 +1498,18 @@ void Backend::recomputeSearchScores() {
             }
         }
 
-        if (it.filename.toLower().contains(qLower))
-            bestScore = std::max(bestScore, float(m_searchThreshold) + 0.12f);
+        if (!isSimilarMode) {
+            const QString fnLow = it.filename.toLower();
+            if (!qLower.isEmpty() && fnLow.contains(qLower))
+                bestScore = std::max(bestScore, float(m_searchThreshold) + 0.12f);
+            for (const QString &nt : m_negativeTerms) {
+                if (fnLow.contains(nt) || it.transcriptPreview.toLower().contains(nt))
+                    bestScore -= 0.55f;
+            }
+        }
+
+        if (isSimilarMode && it.id == m_similarSourceId)
+            bestScore = 1.0f;
 
         m_matchScores[i] = std::max(0.0f, bestScore);
         bool match = (m_matchScores[i] >= float(m_searchThreshold));
@@ -1285,6 +1750,7 @@ QVariantList Backend::gmmClusters() const {
         row["memberCount"] = c.memberCount;
         row["color"] = clusterHexColor(c.clusterId);
         row["aicScore"] = c.aicScore;
+        row["locked"] = c.locked;
         list.append(row);
     }
     return list;
@@ -1326,6 +1792,7 @@ QVariantMap Backend::activeClusterInfo() const {
             m["memberCount"] = c.memberCount;
             m["color"] = clusterHexColor(c.clusterId);
             m["aicScore"] = c.aicScore;
+            m["locked"] = c.locked;
             m["totalClusters"] = static_cast<int>(m_clusters.size());
             return m;
         }
@@ -1392,6 +1859,186 @@ void Backend::previewMoveClusterToDisk(int clusterId) {
     emit planChanged();
     if (m_plan.moves.empty())
         setBanner(tr("All videos in \"%1\" are already in that folder.").arg(folderName), false);
+}
+
+void Backend::renameCluster(int clusterId, const QString &newLabel) {
+    const QString cleaned = newLabel.trimmed();
+    if (cleaned.isEmpty())
+        return;
+    if (!m_store.renameCluster(m_rootDir, clusterId, cleaned, true))
+        return;
+    for (auto &c : m_clusters) {
+        if (c.clusterId == clusterId) {
+            c.label = cleaned;
+            c.locked = true;
+            break;
+        }
+    }
+    for (auto &it : m_items) {
+        if (it.clusterId == clusterId)
+            it.clusterLabel = cleaned;
+    }
+    emit clustersChanged();
+    emit activeClusterChanged();
+    emit libraryChanged();
+    setBanner(tr("Renamed & locked cluster to \"%1\".").arg(cleaned), false);
+}
+
+void Backend::mergeClusters(int srcClusterId, int dstClusterId) {
+    if (srcClusterId == dstClusterId || srcClusterId < 0 || dstClusterId < 0)
+        return;
+    if (!m_store.mergeClusters(m_rootDir, srcClusterId, dstClusterId))
+        return;
+    if (m_activeClusterId == srcClusterId)
+        m_activeClusterId = dstClusterId;
+    reloadLibraryFromStore(false);
+    setBanner(tr("Merged clusters cleanly."), false);
+}
+
+void Backend::exportClusterPlaylist(int clusterId, bool launchPlayer) {
+    QString name = QString("Cluster_%1").arg(clusterId + 1);
+    for (const auto &c : m_clusters) {
+        if (c.clusterId == clusterId && !c.label.isEmpty()) {
+            name = c.label;
+            break;
+        }
+    }
+    std::vector<nebula::MediaItem> subset;
+    for (const auto &it : m_items) {
+        if (it.clusterId == clusterId)
+            subset.push_back(it);
+    }
+    if (subset.empty())
+        return;
+    QString baseDir = m_rootDir.isEmpty() ? QDir::homePath() : m_rootDir;
+    QString path = baseDir + "/" + nebula::Organizer::sanitizeFolderName(name) + ".m3u";
+    QString err;
+    if (!nebula::Organizer::exportPlaylistM3u(subset, path, err)) {
+        setBanner(err, true);
+        return;
+    }
+    setBanner(tr("Exported %1 videos to %2").arg(subset.size()).arg(QFileInfo(path).fileName()), false);
+    if (launchPlayer) {
+        if (!QStandardPaths::findExecutable("mpv").isEmpty())
+            QProcess::startDetached("mpv", {"--playlist=" + path});
+        else
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    }
+}
+
+void Backend::exportSearchPlaylist(bool launchPlayer) {
+    std::vector<nebula::MediaItem> subset;
+    for (size_t i = 0; i < m_items.size(); ++i) {
+        if (i < m_matchFlags.size() && m_matchFlags[i])
+            subset.push_back(m_items[i]);
+    }
+    if (subset.empty()) {
+        setBanner(tr("No matching videos to export."), false);
+        return;
+    }
+    QString baseDir = m_rootDir.isEmpty() ? QDir::homePath() : m_rootDir;
+    QString slug = nebula::Organizer::sanitizeFolderName(m_searchQuery.isEmpty() ? QString("Search") : m_searchQuery);
+    QString path = baseDir + "/nebula_" + slug + ".m3u";
+    QString err;
+    if (!nebula::Organizer::exportPlaylistM3u(subset, path, err)) {
+        setBanner(err, true);
+        return;
+    }
+    setBanner(tr("Exported %1 matches to %2").arg(subset.size()).arg(QFileInfo(path).fileName()), false);
+    if (launchPlayer) {
+        if (!QStandardPaths::findExecutable("mpv").isEmpty())
+            QProcess::startDetached("mpv", {"--playlist=" + path});
+        else
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    }
+}
+
+void Backend::exportClusterSymlinks(int clusterId) {
+    QString name = QString("Cluster %1").arg(clusterId + 1);
+    for (const auto &c : m_clusters) {
+        if (c.clusterId == clusterId && !c.label.isEmpty()) {
+            name = c.label;
+            break;
+        }
+    }
+    std::vector<nebula::MediaItem> subset;
+    for (const auto &it : m_items) {
+        if (it.clusterId == clusterId)
+            subset.push_back(it);
+    }
+    if (subset.empty())
+        return;
+    QString targetRoot = (m_rootDir.isEmpty() ? QFileInfo(subset.front().path).absolutePath() : m_rootDir) + "/_Playlists";
+    int created = 0;
+    QString err;
+    if (nebula::Organizer::exportSymlinks(subset, targetRoot, name, created, err)) {
+        setBanner(tr("Created %1 symlinks in _Playlists/%2").arg(created).arg(nebula::Organizer::sanitizeFolderName(name)), false);
+    } else {
+        setBanner(err, true);
+    }
+}
+
+void Backend::exportSelectionSymlinks(const QString &folderName) {
+    if (m_selectedIds.isEmpty()) {
+        setBanner(tr("Select videos first (click or Shift+drag)."), false);
+        return;
+    }
+    if (folderName.trimmed().isEmpty()) {
+        setBanner(tr("Enter a virtual folder name for symlinks."), false);
+        return;
+    }
+    std::vector<nebula::MediaItem> subset;
+    for (const auto &it : m_items) {
+        if (m_selectedIds.contains(it.id))
+            subset.push_back(it);
+    }
+    QString targetRoot = (m_rootDir.isEmpty() ? QFileInfo(subset.front().path).absolutePath() : m_rootDir) + "/_Playlists";
+    int created = 0;
+    QString err;
+    if (nebula::Organizer::exportSymlinks(subset, targetRoot, folderName, created, err)) {
+        setBanner(tr("Created %1 symlinks in _Playlists/%2 (originals untouched).").arg(created).arg(nebula::Organizer::sanitizeFolderName(folderName)), false);
+    } else {
+        setBanner(err, true);
+    }
+}
+
+QVariantList Backend::duplicatePairs() const {
+    QVariantList list;
+    list.reserve(static_cast<int>(m_duplicates.size()));
+    for (const auto &dp : m_duplicates) {
+        QVariantMap row;
+        row["indexA"] = dp.indexA;
+        row["indexB"] = dp.indexB;
+        row["mediaIdA"] = static_cast<qint64>(dp.idA);
+        row["mediaIdB"] = static_cast<qint64>(dp.idB);
+        row["filenameA"] = dp.filenameA;
+        row["filenameB"] = dp.filenameB;
+        row["pathA"] = dp.pathA;
+        row["pathB"] = dp.pathB;
+        row["similarity"] = double(dp.similarity);
+        row["durationA"] = formatDuration(dp.durationA);
+        row["durationB"] = formatDuration(dp.durationB);
+        row["sizeMbA"] = double(dp.sizeA) / (1024.0 * 1024.0);
+        row["sizeMbB"] = double(dp.sizeB) / (1024.0 * 1024.0);
+        list.append(row);
+    }
+    return list;
+}
+
+void Backend::scanDuplicates(double minSimilarity) {
+    m_duplicates = nebula::Organizer::findNearDuplicates(m_items, float(std::clamp(minSimilarity, 0.80, 0.999)));
+    emit duplicatesChanged();
+    if (m_duplicates.empty())
+        setBanner(tr("No near-duplicates found above %1% similarity.").arg(int(std::llround(minSimilarity * 100))), false);
+    else
+        setBanner(tr("Found %1 near-duplicate pair(s) above %2%.").arg(m_duplicates.size()).arg(int(std::llround(minSimilarity * 100))), false);
+}
+
+void Backend::clearDuplicates() {
+    if (m_duplicates.empty())
+        return;
+    m_duplicates.clear();
+    emit duplicatesChanged();
 }
 
 void Backend::toggleSelection(int index) {
@@ -1664,6 +2311,8 @@ void Backend::reloadLibraryFromStore(bool allowAutoLayout) {
         if (!m_rootDir.isEmpty())
             m_store.setSetting("last_root_dir", m_rootDir);
     }
+    if (!m_rootDir.isEmpty() && !m_items.empty())
+        m_store.registerLibrary(m_rootDir);
     m_clusters = m_store.loadClusterSummary(m_rootDir);
     if (m_clusters.empty() && !m_items.empty()) {
         rebuildClustersFallback();
@@ -1686,6 +2335,7 @@ void Backend::reloadLibraryFromStore(bool allowAutoLayout) {
         m_inspectedIndex = -1;
 
     emit libraryChanged();
+    emit librariesChanged();
     emit clustersChanged();
     emit layoutModeChanged();
     emit snakeChanged();

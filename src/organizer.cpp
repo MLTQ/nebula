@@ -390,4 +390,105 @@ bool Organizer::redoLatest(int &movedCountOut, QString &descriptionOut, QString 
     return true;
 }
 
+std::vector<DuplicatePair> Organizer::findNearDuplicates(const std::vector<MediaItem> &items,
+                                                         float minSimilarity,
+                                                         int maxPairs) {
+    std::vector<DuplicatePair> out;
+    const int n = static_cast<int>(items.size());
+    if (n < 2)
+        return out;
+
+    for (int i = 0; i < n; ++i) {
+        const auto &a = items[i];
+        const auto &ea = a.visualEmbed.empty() ? a.combinedEmbed : a.visualEmbed;
+        if (ea.empty())
+            continue;
+        for (int j = i + 1; j < n; ++j) {
+            const auto &b = items[j];
+            const auto &eb = b.visualEmbed.empty() ? b.combinedEmbed : b.visualEmbed;
+            if (eb.size() != ea.size())
+                continue;
+            float visSim = dotVec(ea, eb);
+            float combSim = (!a.combinedEmbed.empty() && a.combinedEmbed.size() == b.combinedEmbed.size())
+                ? dotVec(a.combinedEmbed, b.combinedEmbed)
+                : visSim;
+            float sim = std::max(visSim, combSim);
+            if (sim >= minSimilarity) {
+                DuplicatePair dp;
+                dp.indexA = i;
+                dp.indexB = j;
+                dp.idA = a.id;
+                dp.idB = b.id;
+                dp.filenameA = a.filename;
+                dp.filenameB = b.filename;
+                dp.pathA = a.path;
+                dp.pathB = b.path;
+                dp.similarity = sim;
+                dp.durationA = a.durationSec;
+                dp.durationB = b.durationSec;
+                dp.sizeA = a.sizeBytes;
+                dp.sizeB = b.sizeBytes;
+                out.push_back(std::move(dp));
+            }
+        }
+    }
+
+    std::sort(out.begin(), out.end(),
+              [](const DuplicatePair &a, const DuplicatePair &b) { return a.similarity > b.similarity; });
+    if (maxPairs > 0 && static_cast<int>(out.size()) > maxPairs)
+        out.resize(maxPairs);
+    return out;
+}
+
+bool Organizer::exportPlaylistM3u(const std::vector<MediaItem> &items,
+                                  const QString &playlistPath,
+                                  QString &errorOut) {
+    if (items.empty()) {
+        errorOut = "No media items to export";
+        return false;
+    }
+    QDir().mkpath(QFileInfo(playlistPath).absolutePath());
+    QFile f(playlistPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        errorOut = QString("Could not write playlist: %1").arg(playlistPath);
+        return false;
+    }
+    QByteArray out = "#EXTM3U\n";
+    for (const auto &it : items) {
+        int dur = static_cast<int>(std::llround(std::max(0.0, it.durationSec)));
+        out += QString("#EXTINF:%1,%2\n%3\n").arg(dur).arg(it.filename, it.path).toUtf8();
+    }
+    f.write(out);
+    f.close();
+    return true;
+}
+
+bool Organizer::exportSymlinks(const std::vector<MediaItem> &items,
+                               const QString &targetRootDir,
+                               const QString &folderName,
+                               int &createdCountOut,
+                               QString &errorOut) {
+    createdCountOut = 0;
+    if (items.empty()) {
+        errorOut = "No media items to symlink";
+        return false;
+    }
+    const QString cleanFolder = sanitizeFolderName(folderName);
+    const QString outDir = QDir::cleanPath(targetRootDir) + "/" + cleanFolder;
+    if (!QDir().mkpath(outDir)) {
+        errorOut = QString("Could not create symlink folder: %1").arg(outDir);
+        return false;
+    }
+    std::vector<QString> reserved;
+    for (const auto &it : items) {
+        if (!QFileInfo::exists(it.path))
+            continue;
+        QString desired = outDir + "/" + it.filename;
+        QString dst = resolveCollisionFreePath(desired, reserved);
+        if (QFile::link(it.path, dst))
+            ++createdCountOut;
+    }
+    return createdCountOut > 0;
+}
+
 } // namespace nebula

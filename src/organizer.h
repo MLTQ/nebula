@@ -25,6 +25,22 @@ struct MovePlan {
     std::vector<PlannedMove> moves;
 };
 
+struct DuplicatePair {
+    int indexA = -1;
+    int indexB = -1;
+    int64_t idA = 0;
+    int64_t idB = 0;
+    QString filenameA;
+    QString filenameB;
+    QString pathA;
+    QString pathB;
+    float similarity = 0.0f;
+    double durationA = 0.0;
+    double durationB = 0.0;
+    int64_t sizeA = 0;
+    int64_t sizeB = 0;
+};
+
 // Organizer engine: builds dry-run file move plans (from auto-clusters,
 // prompt-based semantic buckets, or manual 3D selections), executes atomic
 // moves with collision safety, and provides full persistent undo/redo.
@@ -60,6 +76,23 @@ public:
 
     // Re-applies the latest undone move batch.
     bool redoLatest(int &movedCountOut, QString &descriptionOut, QString &errorOut);
+
+    // Scans library embeddings for near-duplicate / re-encoded video pairs.
+    static std::vector<DuplicatePair> findNearDuplicates(const std::vector<MediaItem> &items,
+                                                         float minSimilarity = 0.94f,
+                                                         int maxPairs = 120);
+
+    // Exports a list of items as an #EXTM3U playlist playable directly in mpv / vlc.
+    static bool exportPlaylistM3u(const std::vector<MediaItem> &items,
+                                  const QString &playlistPath,
+                                  QString &errorOut);
+
+    // Creates a folder of POSIX symlinks pointing to original media files (zero disk duplication).
+    static bool exportSymlinks(const std::vector<MediaItem> &items,
+                               const QString &targetRootDir,
+                               const QString &folderName,
+                               int &createdCountOut,
+                               QString &errorOut);
 
     static QString sanitizeFolderName(const QString &name);
 

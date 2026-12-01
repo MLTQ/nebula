@@ -72,6 +72,7 @@ class NebulaViewport : public QQuickFramebufferObject {
     Q_PROPERTY(QRectF selectionBox READ selectionBox NOTIFY selectionBoxChanged)
     Q_PROPERTY(QVariantList clusterBadges READ clusterBadges NOTIFY clusterBadgesChanged)
     Q_PROPERTY(QVariantList axisLabels READ axisLabels NOTIFY axisLabelsChanged)
+    Q_PROPERTY(int highlightedClusterId READ highlightedClusterId WRITE setHighlightedClusterId NOTIFY highlightedClusterIdChanged)
 
 public:
     explicit NebulaViewport(QQuickItem *parent = nullptr);
@@ -109,9 +110,12 @@ public:
     QVariantList clusterBadges() const { return m_clusterBadges; }
     QVariantList axisLabels() const { return m_axisLabels; }
     bool customAxesActive() const { return m_backend && m_backend->projectionMode() == "axes"; }
+    int highlightedClusterId() const { return m_highlightedClusterId; }
+    void setHighlightedClusterId(int id);
 
     Q_INVOKABLE void resetCamera();
     Q_INVOKABLE void focusMatches();
+    Q_INVOKABLE void focusNode(int index);
     Q_INVOKABLE void focusSnake();
     Q_INVOKABLE void zoomStep(qreal delta);
     Q_INVOKABLE void orbitStep(qreal dYaw, qreal dPitch);
@@ -136,6 +140,10 @@ public:
     int prevHoveredIndex() const { return m_prevHoveredIndex; }
     float prevHoverAnim() const { return m_prevHoverAnim; }
     float snakeUnfurlAnim() const { return m_snakeUnfurl; }
+    const std::vector<QImage> &pendingHoverFlipFrames() const { return m_hoverFlipFrames; }
+    uint64_t hoverFlipVersion() const { return m_hoverFlipVersion; }
+    int hoverFlipFrameIndex() const { return m_hoverFlipFrameIdx; }
+    float hoverScrubPos() const { return m_hoverScrubPos; }
     const std::vector<float> &curSat() const { return m_curSat; }
     const std::vector<float> &curOpacity() const { return m_curOpacity; }
     const std::vector<float> &curScale() const { return m_curScale; }
@@ -152,8 +160,10 @@ signals:
     void selectionBoxChanged();
     void clusterBadgesChanged();
     void axisLabelsChanged();
+    void highlightedClusterIdChanged();
     void nodeClicked(int index);
     void nodeDoubleClicked(int index);
+    void nodeRightClicked(int index, qreal screenX, qreal screenY);
 
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
@@ -174,8 +184,9 @@ private slots:
 
 private:
     void startAnim();
-    int pickNodeAt(const QPointF &pos, QPointF *outScreenCenter = nullptr) const;
+    int pickNodeAt(const QPointF &pos, QPointF *outScreenCenter = nullptr, QRectF *outScreenRect = nullptr) const;
     int pickSnakeSectionAt(const QPointF &pos, QPointF *outScreenCenter = nullptr) const;
+    void loadHoverFlipbookForNode(int index);
     void updateClusterBadges();
     void updateAxisLabels();
     QMatrix4x4 buildViewProjMatrix() const;
@@ -222,8 +233,17 @@ private:
     int m_hoveredIndex = -1;
     int m_hoveredSectionIndex = -1;
     int m_prevHoveredIndex = -1;
+    int m_highlightedClusterId = -1;
     float m_hoverAnim = 0.0f;
     float m_prevHoverAnim = 0.0f;
+    std::vector<QImage> m_hoverFlipFrames;
+    uint64_t m_hoverFlipVersion = 0;
+    int m_hoverFlipFrameCount = 0;
+    int m_hoverFlipFrameIdx = -1;
+    float m_hoverFlipPhase = 0.0f;
+    float m_hoverScrubPos = -1.0f;
+    bool m_hoverManualScrub = false;
+    QRectF m_hoverCardRect;
     QPointF m_hoverScreenPos;
     QPointF m_lastMousePos;
     QPointF m_pressPos;

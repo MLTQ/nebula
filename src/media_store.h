@@ -48,6 +48,14 @@ struct ClusterInfo {
     float centerZ = 0.0f;
     float radius = 0.25f;
     double aicScore = 0.0;
+    bool locked = false;
+};
+
+struct LibraryInfo {
+    QString rootDir;
+    QString name;
+    int itemCount = 0;
+    QString lastOpened;
 };
 
 struct MediaItem {
@@ -139,9 +147,16 @@ public:
     QHash<QString, std::vector<float>> loadConceptEmbeddings() const;
     bool saveConceptEmbeddings(const std::vector<std::pair<QString, std::vector<float>>> &entries);
 
-    // Saves/loads GMM+AIC cluster summary metadata.
+    // Saves/loads GMM+AIC cluster summary metadata, and supports manual rename/lock & merge.
     bool saveClusterSummary(const QString &rootDir, double aicScore, const std::vector<ClusterInfo> &clusters);
     std::vector<ClusterInfo> loadClusterSummary(const QString &rootDir) const;
+    bool renameCluster(const QString &rootDir, int clusterId, const QString &newLabel, bool lock = true);
+    bool mergeClusters(const QString &rootDir, int srcClusterId, int dstClusterId);
+
+    // Multi-library workspace profiles (separate indexed folders in the same DB).
+    bool registerLibrary(const QString &rootDir, const QString &name = {});
+    std::vector<LibraryInfo> listLibraries() const;
+    bool removeLibrary(const QString &rootDir);
 
     // Updates a file's path/folder/filename after an organizer move.
     bool updateItemPath(int64_t mediaId, const QString &newPath);

@@ -7,6 +7,7 @@ import QtQuick.Layouts
 // dry-run file move preview, Apply, and persistent Undo/Redo.
 Rectangle {
     id: panel
+    signal locateNode(int index)
     property bool boxSelectActive: modeTabs.currentIndex === 2
     property bool hasTextFocus: promptArea.activeFocus || manualFolderField.activeFocus
 
@@ -74,16 +75,17 @@ Rectangle {
             id: modeTabs
             Layout.fillWidth: true
             background: Rectangle { color: "transparent" }
-            TabButton { text: qsTr("Clusters"); font.pixelSize: 12 }
-            TabButton { text: qsTr("Prompts"); font.pixelSize: 12 }
-            TabButton { text: qsTr("3D Pick"); font.pixelSize: 12 }
+            TabButton { text: qsTr("Clusters"); font.pixelSize: 11 }
+            TabButton { text: qsTr("Prompts"); font.pixelSize: 11 }
+            TabButton { text: qsTr("3D Pick"); font.pixelSize: 11 }
+            TabButton { text: qsTr("Dupes"); font.pixelSize: 11 }
         }
 
         StackLayout {
             id: strategyStack
             Layout.fillWidth: true
             Layout.fillHeight: false
-            Layout.preferredHeight: currentIndex === 0 ? 128 : (currentIndex === 1 ? 210 : 168)
+            Layout.preferredHeight: currentIndex === 0 ? 128 : (currentIndex === 1 ? 210 : (currentIndex === 2 ? 196 : 122))
             currentIndex: modeTabs.currentIndex
 
             // Tab 0: Auto-Cluster Suggestions
@@ -241,23 +243,95 @@ Rectangle {
                     placeholderText: qsTr("Target subfolder name (e.g. Bigfoot Episodes)")
                     font.pixelSize: 12
                 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 34
+                        radius: Math.min(6, theme.radius)
+                        color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? theme.accent : Qt.rgba(1, 1, 1, 0.10)
+                        Text {
+                            anchors.centerIn: parent
+                            text: qsTr("Preview Move")
+                            color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? theme.accentForeground : "#6b778d"
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: backend.selectedCount > 0 && manualFolderField.text.trim().length > 0
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.previewMoveSelection(manualFolderField.text)
+                        }
+                    }
+                    Rectangle {
+                        Layout.preferredWidth: symSelTxt.implicitWidth + 16
+                        Layout.preferredHeight: 34
+                        radius: Math.min(6, theme.radius)
+                        color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.05)
+                        border.color: Qt.rgba(1, 1, 1, 0.14)
+                        border.width: 1
+                        Text {
+                            id: symSelTxt
+                            anchors.centerIn: parent
+                            text: qsTr("Symlinks")
+                            color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? "#e2e8f0" : "#6b778d"
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: backend.selectedCount > 0 && manualFolderField.text.trim().length > 0
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.exportSelectionSymlinks(manualFolderField.text)
+                        }
+                    }
+                }
+            }
+
+            // Tab 3: Near-Duplicate Detector
+            ColumnLayout {
+                spacing: 8
+                Text {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: "#9aa4b8"
+                    font.pixelSize: 11
+                    text: qsTr("Find near-duplicate downloads, re-encodes, or identical clips by embedding cosine similarity.")
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: qsTr("Min sim: %1%").arg(Math.round(dupeThresh.value * 100))
+                        color: "#cbd5e1"
+                        font.pixelSize: 11
+                    }
+                    Slider {
+                        id: dupeThresh
+                        Layout.fillWidth: true
+                        from: 0.85
+                        to: 0.99
+                        stepSize: 0.01
+                        value: 0.94
+                    }
+                }
                 Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 36
+                    Layout.preferredHeight: 34
                     radius: Math.min(6, theme.radius)
-                    color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? theme.accent : Qt.rgba(1, 1, 1, 0.10)
+                    color: theme.accent
                     Text {
                         anchors.centerIn: parent
-                        text: qsTr("Preview Selection Move")
-                        color: (backend.selectedCount > 0 && manualFolderField.text.trim().length > 0) ? theme.accentForeground : "#6b778d"
+                        text: qsTr("Scan Near-Duplicates")
+                        color: theme.accentForeground
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                     MouseArea {
                         anchors.fill: parent
-                        enabled: backend.selectedCount > 0 && manualFolderField.text.trim().length > 0
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: backend.previewMoveSelection(manualFolderField.text)
+                        onClicked: backend.scanDuplicates(dupeThresh.value)
                     }
                 }
             }
@@ -270,12 +344,16 @@ Rectangle {
             color: Qt.rgba(1, 1, 1, 0.09)
         }
 
-        // Dry-Run Move Preview List
+        // Dry-Run Move Preview List (or Near-Duplicates List when on Dupes tab)
         RowLayout {
             Layout.fillWidth: true
             Text {
-                text: backend.planSummary.length > 0 ? backend.planSummary : qsTr("Move Preview (no changes yet)")
-                color: backend.planSummary.length > 0 ? "#f8fafc" : "#6b778d"
+                text: modeTabs.currentIndex === 3
+                    ? (backend.duplicatePairs.length > 0
+                        ? qsTr("%1 near-duplicate pair(s)").arg(backend.duplicatePairs.length)
+                        : qsTr("No duplicates scanned yet"))
+                    : (backend.planSummary.length > 0 ? backend.planSummary : qsTr("Move Preview (no changes yet)"))
+                color: (modeTabs.currentIndex === 3 ? backend.duplicatePairs.length > 0 : backend.planSummary.length > 0) ? "#f8fafc" : "#6b778d"
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
@@ -284,7 +362,79 @@ Rectangle {
         }
 
         ListView {
+            id: dupesList
+            visible: modeTabs.currentIndex === 3
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            spacing: 6
+            model: backend.duplicatePairs
+
+            delegate: Rectangle {
+                width: dupesList.width
+                implicitHeight: dupeCol.implicitHeight + 12
+                radius: Math.min(4, theme.radius)
+                color: Qt.rgba(1, 1, 1, 0.04)
+                border.color: Qt.alpha(theme.accent, 0.35)
+                border.width: 1
+
+                ColumnLayout {
+                    id: dupeCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 6
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: Math.round((modelData.similarity || 0) * 100) + "% match"
+                            color: theme.accent
+                            font.pixelSize: 10
+                            font.weight: Font.Bold
+                        }
+                        Item { Layout.fillWidth: true }
+                        ToolButton {
+                            implicitHeight: 20
+                            text: qsTr("Play A")
+                            font.pixelSize: 10
+                            onClicked: backend.openMedia(modelData.indexA)
+                        }
+                        ToolButton {
+                            implicitHeight: 20
+                            text: qsTr("Play B")
+                            font.pixelSize: 10
+                            onClicked: backend.openMedia(modelData.indexB)
+                        }
+                        ToolButton {
+                            implicitHeight: 20
+                            text: qsTr("3D")
+                            font.pixelSize: 10
+                            onClicked: panel.locateNode(modelData.indexA)
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "A: " + modelData.filenameA + " (" + modelData.durationA + ")"
+                        color: "#e2e8f0"
+                        font.pixelSize: 11
+                        elide: Text.ElideMiddle
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "B: " + modelData.filenameB + " (" + modelData.durationB + ")"
+                        color: "#94a3b8"
+                        font.pixelSize: 11
+                        elide: Text.ElideMiddle
+                    }
+                }
+            }
+        }
+
+        ListView {
             id: planList
+            visible: modeTabs.currentIndex !== 3
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true

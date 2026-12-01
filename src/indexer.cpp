@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <future>
 
 namespace nebula {
 
@@ -569,8 +570,68 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
     if (onProgress)
         onProgress(prog);
 
+    // Producer-consumer 1-item CPU lookahead: decode next file's ffprobe + thumbnail + RGB frames
+    // on a background CPU thread while the GPU runs Clipstral + Whisper on the current video!
+    struct PrefetchedMedia {
+        int fileIdx = -1;
+        bool ok = false;
+        double durationSec = 0.0;
+        int srcW = 0, srcH = 0;
+        int targetW = 0, targetH = 0;
+        bool hasSubs = false;
+        QByteArray thumbnailJpg;
+        std::vector<uint8_t> rgb;
+        int actualFrames = 0;
+    };
+
+    auto decodeMediaCpu = [&](int targetIdx) -> PrefetchedMedia {
+        PrefetchedMedia pm;
+        pm.fileIdx = targetIdx;
+        if (targetIdx < 0 || targetIdx >= files.size() || cancelFlag.load())
+            return pm;
+        const QString p = files[targetIdx];
+        const bool isImg = isImageFile(p);
+        if (!probeMedia(p, pm.durationSec, pm.srcW, pm.srcH, pm.hasSubs))
+            return pm;
+        ClipstralEngine::computeKeepRatioSize(pm.srcH, pm.srcW, options.maxImageSide, pm.targetH, pm.targetW);
+        pm.thumbnailJpg = extractThumbnail(p, pm.durationSec * 0.25, isImg);
+        if (isImg) {
+            pm.ok = extractImageRgb(p, pm.targetW, pm.targetH, pm.rgb);
+            pm.actualFrames = pm.ok ? 1 : 0;
+        } else {
+            pm.ok = extractVideoFramesRgb(p, pm.durationSec, options.videoFrames,
+                                          pm.targetW, pm.targetH, pm.rgb, pm.actualFrames);
+        }
+        return pm;
+    };
+
+    auto findNextWorkIndex = [&](int afterIdx) -> int {
+        for (int j = afterIdx + 1; j < files.size(); ++j) {
+            QFileInfo nfi(files[j]);
+            if (options.forceReindex ||
+                !m_store.isUpToDate(nfi.absoluteFilePath(), nfi.lastModified().toSecsSinceEpoch(), nfi.size(), true)) {
+                return j;
+            }
+        }
+        return -1;
+    };
+
+    std::future<PrefetchedMedia> prefetchFut;
+    int prefetchedIdx = -1;
+    auto launchPrefetchAfter = [&](int currentIdx) {
+        int nextIdx = findNextWorkIndex(currentIdx);
+        if (nextIdx >= 0 && !cancelFlag.load()) {
+            prefetchedIdx = nextIdx;
+            prefetchFut = std::async(std::launch::async, decodeMediaCpu, nextIdx);
+        } else {
+            prefetchedIdx = -1;
+        }
+    };
+
     for (int idx = 0; idx < files.size(); ++idx) {
         if (cancelFlag.load()) {
+            if (prefetchFut.valid())
+                prefetchFut.wait();
             if (prog.indexed > 0)
                 recomputeLayout(root.absolutePath(), "combined", errorOut);
             errorOut = "Cancelled";
@@ -597,16 +658,32 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         if (onProgress)
             onProgress(prog);
 
-        double durationSec = 0.0;
-        int srcW = 0, srcH = 0;
-        bool hasSubs = false;
-        if (!probeMedia(path, durationSec, srcW, srcH, hasSubs)) {
+        PrefetchedMedia pm;
+        if (prefetchFut.valid() && prefetchedIdx == idx) {
+            pm = prefetchFut.get();
+            prefetchedIdx = -1;
+        } else {
+            if (prefetchFut.valid()) {
+                prefetchFut.wait();
+                prefetchedIdx = -1;
+            }
+            pm = decodeMediaCpu(idx);
+        }
+
+        // Kick off CPU decode for video N+1 right before GPU work begins on video N!
+        launchPrefetchAfter(idx);
+
+        if (!pm.ok) {
             prog.failed++;
             continue;
         }
 
-        int targetH = 0, targetW = 0;
-        ClipstralEngine::computeKeepRatioSize(srcH, srcW, options.maxImageSide, targetH, targetW);
+        const double durationSec = pm.durationSec;
+        const int srcW = pm.srcW;
+        const int srcH = pm.srcH;
+        const bool hasSubs = pm.hasSubs;
+        const int targetW = pm.targetW;
+        const int targetH = pm.targetH;
 
         MediaItem item;
         item.path = fi.absoluteFilePath();
@@ -618,21 +695,13 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
         item.width = srcW;
         item.height = srcH;
         item.mediaType = isImg ? "image" : "video";
-        item.thumbnailJpg = extractThumbnail(path, durationSec * 0.25, isImg);
+        item.thumbnailJpg = std::move(pm.thumbnailJpg);
 
-        std::vector<uint8_t> rgb;
-        int actualFrames = 0;
+        std::vector<uint8_t> rgb = std::move(pm.rgb);
+        int actualFrames = pm.actualFrames;
         if (isImg) {
-            if (!extractImageRgb(path, targetW, targetH, rgb)) {
-                prog.failed++;
-                continue;
-            }
             item.visualEmbed = m_engine.encodeImageRgb(rgb.data(), targetH, targetW);
         } else {
-            if (!extractVideoFramesRgb(path, durationSec, options.videoFrames, targetW, targetH, rgb, actualFrames)) {
-                prog.failed++;
-                continue;
-            }
             if (actualFrames == 1)
                 item.visualEmbed = m_engine.encodeImageRgb(rgb.data(), targetH, targetW);
             else
@@ -657,6 +726,8 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
                     onProgress(prog);
             });
             if (cancelFlag.load()) {
+                if (prefetchFut.valid())
+                    prefetchFut.wait();
                 if (prog.indexed > 0)
                     recomputeLayout(root.absolutePath(), "combined", errorOut);
                 errorOut = "Cancelled";
@@ -778,6 +849,9 @@ bool MediaIndexer::indexDirectory(const QString &rootDir,
             }
         }
     }
+
+    if (prefetchFut.valid())
+        prefetchFut.wait();
 
     m_store.pruneMissingFiles(root.absolutePath());
 
@@ -973,13 +1047,20 @@ bool MediaIndexer::relabelClustersFromEmbeddings(
     if (!secIds.empty())
         m_store.updateSectionLabels(secIds, secLabels, secScores);
 
+    // Respect locked (manually renamed) clusters so relabeling never overwrites custom user names
+    std::vector<ClusterInfo> unlockedClusters;
+    for (const auto &c : clusters) {
+        if (!c.locked)
+            unlockedClusters.push_back(c);
+    }
+
     std::vector<ClusterLabelResult> labeled;
     if (llmCfg && llmCfg->enabled) {
         labeled = m_labeler.labelClustersWithLlm(
-            items, clusters, embeddingMode, *llmCfg, cf,
+            items, unlockedClusters, embeddingMode, *llmCfg, cf,
             [&](int done, int total, const ClusterLabelResult &latest) {
                 for (auto &c : clusters) {
-                    if (c.clusterId == latest.clusterId) {
+                    if (c.clusterId == latest.clusterId && !c.locked) {
                         c.label = latest.label;
                         break;
                     }
@@ -989,12 +1070,12 @@ bool MediaIndexer::relabelClustersFromEmbeddings(
                     onStep(done, total, latest.label);
             });
     } else {
-        labeled = m_labeler.labelClustersOffline(items, clusters, embeddingMode);
+        labeled = m_labeler.labelClustersOffline(items, unlockedClusters, embeddingMode);
     }
 
     for (const auto &r : labeled) {
         for (auto &c : clusters) {
-            if (c.clusterId == r.clusterId) {
+            if (c.clusterId == r.clusterId && !c.locked) {
                 c.label = r.label;
                 break;
             }

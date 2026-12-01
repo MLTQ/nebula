@@ -6,6 +6,8 @@
 #include <QHash>
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace nebula {
@@ -63,6 +65,11 @@ bool MediaStore::open(const QString &dbPath, QString &errorOut) {
         CREATE TABLE IF NOT EXISTS concept_cache (
             label TEXT PRIMARY KEY,
             embed BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS libraries (
+            root_dir TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            last_opened TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS media_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,9 +153,10 @@ bool MediaStore::open(const QString &dbPath, QString &errorOut) {
         return false;
     }
 
-    // Forward-migrate existing databases created before GMM posterior/label columns existed
+    // Forward-migrate existing databases created before GMM posterior/label/lock columns existed
     ensureColumn("media_items", "cluster_prob", "REAL NOT NULL DEFAULT 1.0");
     ensureColumn("media_items", "cluster_label", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("gmm_clusters", "locked", "INTEGER NOT NULL DEFAULT 0");
     return true;
 }
 
@@ -592,8 +600,8 @@ bool MediaStore::saveClusterSummary(const QString &rootDir, double aicScore, con
     }
     sqlite3_stmt *insStmt = nullptr;
     const char *sql =
-        "INSERT INTO gmm_clusters(root_dir, cluster_id, label, member_count, center_x, center_y, center_z, radius, aic_score) "
-        "VALUES(?,?,?,?,?,?,?,?,?);";
+        "INSERT INTO gmm_clusters(root_dir, cluster_id, label, member_count, center_x, center_y, center_z, radius, aic_score, locked) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?);";
     if (sqlite3_prepare_v2(m_db, sql, -1, &insStmt, nullptr) == SQLITE_OK) {
         for (const auto &c : clusters) {
             const QByteArray lbl = c.label.toUtf8();
@@ -607,6 +615,7 @@ bool MediaStore::saveClusterSummary(const QString &rootDir, double aicScore, con
             sqlite3_bind_double(insStmt, 7, c.centerZ);
             sqlite3_bind_double(insStmt, 8, c.radius);
             sqlite3_bind_double(insStmt, 9, aicScore);
+            sqlite3_bind_int(insStmt, 10, c.locked ? 1 : 0);
             sqlite3_step(insStmt);
         }
         sqlite3_finalize(insStmt);
@@ -621,7 +630,7 @@ std::vector<ClusterInfo> MediaStore::loadClusterSummary(const QString &rootDir) 
         return out;
     sqlite3_stmt *stmt = nullptr;
     const char *sql =
-        "SELECT cluster_id, label, member_count, center_x, center_y, center_z, radius, aic_score "
+        "SELECT cluster_id, label, member_count, center_x, center_y, center_z, radius, aic_score, locked "
         "FROM gmm_clusters WHERE root_dir = ? ORDER BY cluster_id ASC;";
     if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return out;
@@ -637,10 +646,217 @@ std::vector<ClusterInfo> MediaStore::loadClusterSummary(const QString &rootDir) 
         c.centerZ = static_cast<float>(sqlite3_column_double(stmt, 5));
         c.radius = static_cast<float>(sqlite3_column_double(stmt, 6));
         c.aicScore = sqlite3_column_double(stmt, 7);
+        c.locked = (sqlite3_column_int(stmt, 8) != 0);
         out.push_back(std::move(c));
     }
     sqlite3_finalize(stmt);
     return out;
+}
+
+bool MediaStore::renameCluster(const QString &rootDir, int clusterId, const QString &newLabel, bool lock) {
+    std::lock_guard<std::recursive_mutex> guard(m_mu);
+    if (!m_db || newLabel.trimmed().isEmpty())
+        return false;
+    const QString cleanRoot = QDir::cleanPath(rootDir);
+    const QByteArray rootUtf8 = cleanRoot.toUtf8();
+    const QByteArray lblUtf8 = newLabel.trimmed().toUtf8();
+
+    QString err;
+    execSql("BEGIN IMMEDIATE;", err);
+
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "UPDATE gmm_clusters SET label=?, locked=? WHERE root_dir=? AND cluster_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, lblUtf8.constData(), lblUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, lock ? 1 : 0);
+        sqlite3_bind_text(stmt, 3, rootUtf8.constData(), rootUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 4, clusterId);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+
+    QString pref = cleanRoot;
+    if (!pref.isEmpty() && !pref.endsWith('/'))
+        pref += '/';
+    const QByteArray likePat = (pref + "%").toUtf8();
+    const char *msql = cleanRoot.isEmpty()
+        ? "UPDATE media_items SET cluster_label=? WHERE cluster_id=?;"
+        : "UPDATE media_items SET cluster_label=? WHERE cluster_id=? AND path LIKE ?;";
+    if (sqlite3_prepare_v2(m_db, msql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, lblUtf8.constData(), lblUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, clusterId);
+        if (!cleanRoot.isEmpty())
+            sqlite3_bind_text(stmt, 3, likePat.constData(), likePat.size(), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    return execSql("COMMIT;", err);
+}
+
+bool MediaStore::mergeClusters(const QString &rootDir, int srcClusterId, int dstClusterId) {
+    std::lock_guard<std::recursive_mutex> guard(m_mu);
+    if (!m_db || srcClusterId == dstClusterId || srcClusterId < 0 || dstClusterId < 0)
+        return false;
+
+    auto clusters = loadClusterSummary(rootDir);
+    QString dstLabel = QString("Cluster %1").arg(dstClusterId + 1);
+    for (const auto &c : clusters) {
+        if (c.clusterId == dstClusterId && !c.label.isEmpty()) {
+            dstLabel = c.label;
+            break;
+        }
+    }
+
+    const QString cleanRoot = QDir::cleanPath(rootDir);
+    QString pref = cleanRoot;
+    if (!pref.isEmpty() && !pref.endsWith('/'))
+        pref += '/';
+    const QByteArray likePat = (pref + "%").toUtf8();
+    const QByteArray lblUtf8 = dstLabel.toUtf8();
+
+    QString err;
+    execSql("BEGIN IMMEDIATE;", err);
+    sqlite3_stmt *stmt = nullptr;
+    const char *msql = cleanRoot.isEmpty()
+        ? "UPDATE media_items SET cluster_id=?, cluster_label=? WHERE cluster_id=?;"
+        : "UPDATE media_items SET cluster_id=?, cluster_label=? WHERE cluster_id=? AND path LIKE ?;";
+    if (sqlite3_prepare_v2(m_db, msql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, dstClusterId);
+        sqlite3_bind_text(stmt, 2, lblUtf8.constData(), lblUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 3, srcClusterId);
+        if (!cleanRoot.isEmpty())
+            sqlite3_bind_text(stmt, 4, likePat.constData(), likePat.size(), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    execSql("COMMIT;", err);
+
+    // Recompute summary geometry cleanly for the remaining clusters
+    auto items = loadAll(rootDir);
+    std::vector<ClusterInfo> updated;
+    double aic = clusters.empty() ? 0.0 : clusters.front().aicScore;
+    for (auto c : clusters) {
+        if (c.clusterId == srcClusterId)
+            continue;
+        c.memberCount = 0;
+        c.centerX = c.centerY = c.centerZ = 0.0f;
+        c.radius = 0.16f;
+        for (const auto &it : items) {
+            if (it.clusterId == c.clusterId) {
+                c.memberCount++;
+                c.centerX += it.posX;
+                c.centerY += it.posY;
+                c.centerZ += it.posZ;
+            }
+        }
+        if (c.memberCount > 0) {
+            c.centerX /= float(c.memberCount);
+            c.centerY /= float(c.memberCount);
+            c.centerZ /= float(c.memberCount);
+            for (const auto &it : items) {
+                if (it.clusterId == c.clusterId) {
+                    float dx = it.posX - c.centerX, dy = it.posY - c.centerY, dz = it.posZ - c.centerZ;
+                    c.radius = std::max(c.radius, std::sqrt(dx * dx + dy * dy + dz * dz) + 0.14f);
+                }
+            }
+            updated.push_back(std::move(c));
+        }
+    }
+    return saveClusterSummary(rootDir, aic, updated);
+}
+
+bool MediaStore::registerLibrary(const QString &rootDir, const QString &name) {
+    std::lock_guard<std::recursive_mutex> guard(m_mu);
+    if (!m_db || rootDir.trimmed().isEmpty())
+        return false;
+    const QString clean = QDir::cleanPath(rootDir);
+    QString disp = name.trimmed();
+    if (disp.isEmpty())
+        disp = QFileInfo(clean).fileName();
+    if (disp.isEmpty())
+        disp = clean;
+    const QByteArray r = clean.toUtf8();
+    const QByteArray n = disp.toUtf8();
+    const QByteArray ts = QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toUtf8();
+    sqlite3_stmt *stmt = nullptr;
+    const char *sql =
+        "INSERT INTO libraries(root_dir, name, last_opened) VALUES(?, ?, ?) "
+        "ON CONFLICT(root_dir) DO UPDATE SET name=excluded.name, last_opened=excluded.last_opened;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(stmt, 1, r.constData(), r.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, n.constData(), n.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, ts.constData(), ts.size(), SQLITE_TRANSIENT);
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+std::vector<LibraryInfo> MediaStore::listLibraries() const {
+    std::lock_guard<std::recursive_mutex> guard(m_mu);
+    std::vector<LibraryInfo> out;
+    if (!m_db)
+        return out;
+    sqlite3_stmt *stmt = nullptr;
+    const char *sql = "SELECT root_dir, name, last_opened FROM libraries ORDER BY last_opened DESC;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        LibraryInfo li;
+        li.rootDir = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
+        li.name = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1)));
+        li.lastOpened = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 2)));
+        out.push_back(std::move(li));
+    }
+    sqlite3_finalize(stmt);
+
+    // Count items inside each registered library
+    sqlite3_stmt *cstmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM media_items WHERE path LIKE ?;", -1, &cstmt, nullptr) == SQLITE_OK) {
+        for (auto &li : out) {
+            QString pref = QDir::cleanPath(li.rootDir);
+            if (!pref.endsWith('/'))
+                pref += '/';
+            const QByteArray pat = (pref + "%").toUtf8();
+            sqlite3_reset(cstmt);
+            sqlite3_bind_text(cstmt, 1, pat.constData(), pat.size(), SQLITE_TRANSIENT);
+            if (sqlite3_step(cstmt) == SQLITE_ROW)
+                li.itemCount = sqlite3_column_int(cstmt, 0);
+        }
+        sqlite3_finalize(cstmt);
+    }
+    return out;
+}
+
+bool MediaStore::removeLibrary(const QString &rootDir) {
+    std::lock_guard<std::recursive_mutex> guard(m_mu);
+    if (!m_db || rootDir.trimmed().isEmpty())
+        return false;
+    const QString clean = QDir::cleanPath(rootDir);
+    QString pref = clean;
+    if (!pref.endsWith('/'))
+        pref += '/';
+    const QByteArray rootUtf8 = clean.toUtf8();
+    const QByteArray likePat = (pref + "%").toUtf8();
+
+    QString err;
+    execSql("BEGIN IMMEDIATE;", err);
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM media_items WHERE path LIKE ?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, likePat.constData(), likePat.size(), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM gmm_clusters WHERE root_dir = ?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, rootUtf8.constData(), rootUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM libraries WHERE root_dir = ?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, rootUtf8.constData(), rootUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    return execSql("COMMIT;", err);
 }
 
 bool MediaStore::updateItemPath(int64_t mediaId, const QString &newPath) {
@@ -815,6 +1031,7 @@ bool MediaStore::clearAll() {
         DELETE FROM video_sections;
         DELETE FROM media_items;
         DELETE FROM gmm_clusters;
+        DELETE FROM libraries;
         DELETE FROM move_entries;
         DELETE FROM move_batches;
         DELETE FROM app_settings WHERE key = 'last_root_dir';

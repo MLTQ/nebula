@@ -10,10 +10,11 @@ import QtQuick.Layouts
 Rectangle {
     id: pop
     property bool open: false
-    property bool hasTextFocus: xField.activeFocus || yField.activeFocus || zField.activeFocus
+    property bool hasTextFocus: xField.activeFocus || yField.activeFocus || zField.activeFocus || guidedField.activeFocus
+    property int activeTab: backend.projectionMode === "axes" ? 1 : (backend.projectionMode === "guided" ? 2 : 0)
 
     visible: open
-    width: 390
+    width: 400
     implicitHeight: col.implicitHeight + 28
     radius: theme.radius
     color: Qt.rgba(0.068, 0.076, 0.102, 0.97)
@@ -22,6 +23,7 @@ Rectangle {
     z: 35
 
     function applyNow() {
+        pop.activeTab = 1
         backend.applyCustomAxes(xField.text, yField.text, zField.text)
     }
 
@@ -29,7 +31,13 @@ Rectangle {
         xField.text = x
         yField.text = y
         zField.text = z
+        pop.activeTab = 1
         backend.applyCustomAxes(x, y, z)
+    }
+
+    function applyGuidedNow() {
+        pop.activeTab = 2
+        backend.applyGuidedUmap(guidedField.text)
     }
 
     ColumnLayout {
@@ -58,7 +66,7 @@ Rectangle {
             }
         }
 
-        // Segmented switch: Auto UMAP vs Custom Axes
+        // Segmented switch: Auto UMAP vs Custom Axes vs Guided UMAP
         Rectangle {
             Layout.fillWidth: true
             height: 32
@@ -76,18 +84,21 @@ Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     radius: Math.min(4, theme.radius)
-                    color: backend.projectionMode === "umap" ? theme.accent : "transparent"
+                    color: pop.activeTab === 0 ? theme.accent : "transparent"
                     Text {
                         anchors.centerIn: parent
-                        text: qsTr("Auto 3D UMAP")
+                        text: qsTr("Auto UMAP")
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
-                        color: backend.projectionMode === "umap" ? theme.accentForeground : "#cbd5e1"
+                        color: pop.activeTab === 0 ? theme.accentForeground : "#cbd5e1"
                     }
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: backend.useUmapProjection()
+                        onClicked: {
+                            pop.activeTab = 0
+                            backend.useUmapProjection()
+                        }
                     }
                 }
 
@@ -95,22 +106,123 @@ Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     radius: Math.min(4, theme.radius)
-                    color: backend.projectionMode === "axes" ? theme.accent : "transparent"
+                    color: pop.activeTab === 1 ? theme.accent : "transparent"
                     Text {
                         anchors.centerIn: parent
-                        text: qsTr("Custom X · Y · Z Axes")
+                        text: qsTr("X · Y · Z Axes")
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
-                        color: backend.projectionMode === "axes" ? theme.accentForeground : "#cbd5e1"
+                        color: pop.activeTab === 1 ? theme.accentForeground : "#cbd5e1"
                     }
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: pop.applyNow()
+                        onClicked: pop.activeTab = 1
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    radius: Math.min(4, theme.radius)
+                    color: pop.activeTab === 2 ? theme.accent : "transparent"
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("Guided UMAP")
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                        color: pop.activeTab === 2 ? theme.accentForeground : "#cbd5e1"
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: pop.activeTab = 2
                     }
                 }
             }
         }
+
+        // Guided UMAP section (visible on tab 2)
+        ColumnLayout {
+            visible: pop.activeTab === 2
+            Layout.fillWidth: true
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: "#94a3b8"
+                font.pixelSize: 11
+                text: qsTr("Steer UMAP through a specific lens (e.g. \"comedy\", \"cinematography\", \"bigfoot\") so local clusters organize around that topic.")
+            }
+
+            TextField {
+                id: guidedField
+                Layout.fillWidth: true
+                Layout.preferredHeight: 34
+                font.pixelSize: 12
+                placeholderText: qsTr("Topic lens (e.g. comedy, cinematography, technical)")
+                text: backend.guidedTopic
+                Keys.onReturnPressed: pop.applyGuidedNow()
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 5
+                Repeater {
+                    model: ["comedy", "cinematography", "calm", "technical", "storytelling"]
+                    Rectangle {
+                        height: 22
+                        width: gTxt.implicitWidth + 12
+                        radius: 4
+                        color: Qt.rgba(1, 1, 1, 0.06)
+                        border.color: Qt.rgba(1, 1, 1, 0.12)
+                        border.width: 1
+                        Text {
+                            id: gTxt
+                            anchors.centerIn: parent
+                            text: modelData
+                            color: "#cbd5e1"
+                            font.pixelSize: 10
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                guidedField.text = modelData
+                                pop.applyGuidedNow()
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 34
+                radius: Math.min(5, theme.radius)
+                color: theme.accent
+                opacity: (backend.itemCount >= 3 && guidedField.text.trim().length > 0) ? 1.0 : 0.45
+                Text {
+                    anchors.centerIn: parent
+                    text: qsTr("Run Guided UMAP")
+                    color: theme.accentForeground
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: backend.itemCount >= 3 && guidedField.text.trim().length > 0
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: pop.applyGuidedNow()
+                }
+            }
+        }
+
+        ColumnLayout {
+            visible: pop.activeTab !== 2
+            Layout.fillWidth: true
+            spacing: 10
 
         Text {
             Layout.fillWidth: true
@@ -261,11 +373,12 @@ Rectangle {
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
             }
-            MouseArea {
-                anchors.fill: parent
-                enabled: backend.itemCount > 0
-                cursorShape: Qt.PointingHandCursor
-                onClicked: pop.applyNow()
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: backend.itemCount > 0
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: pop.applyNow()
+                }
             }
         }
     }

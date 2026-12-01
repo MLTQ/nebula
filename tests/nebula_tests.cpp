@@ -511,6 +511,110 @@ private slots:
         QVERIFY(std::fabs(backend.items()[0].posX - umapX0) < 1e-4f);
     }
 
+    void multiLibraryWorkspacesDuplicatesExportsAndPowerSearch() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("lib_a");
+        QDir(dir.path()).mkpath("lib_b");
+        const QString dbPath = dir.filePath("workspaces.db");
+
+        const QString fA1 = dir.filePath("lib_a/bigfoot_expedition.mp4");
+        const QString fA2 = dir.filePath("lib_a/bigfoot_expedition_copy.mp4");
+        const QString fA3 = dir.filePath("lib_a/bigfoot_podcast_ep1.mp4");
+        const QString fB1 = dir.filePath("lib_b/sourdough_bake.mp4");
+        write(fA1, "vidA1");
+        write(fA2, "vidA2");
+        write(fA3, "vidA3");
+        write(fB1, "vidB1");
+
+        {
+            nebula::MediaStore store;
+            QString err;
+            QVERIFY(store.open(dbPath, err));
+            constexpr int D = nebula::ClipstralEngine::kEmbedDim;
+
+            auto makeItem = [&](const QString &p, int axis, const QString &transcript) {
+                nebula::MediaItem it;
+                QFileInfo fi(p);
+                it.path = fi.absoluteFilePath();
+                it.filename = fi.fileName();
+                it.folder = fi.absolutePath();
+                it.mtime = 1700000000;
+                it.sizeBytes = 1024;
+                it.durationSec = 90.0;
+                it.mediaType = "video";
+                it.visualEmbed.assign(D, 0.0f);
+                it.visualEmbed[axis] = 1.0f;
+                it.combinedEmbed = it.visualEmbed;
+                it.transcriptPreview = transcript;
+                nebula::TranscriptChunk ch;
+                ch.startSec = 12.0;
+                ch.endSec = 24.0;
+                ch.text = transcript;
+                it.chunks.push_back(ch);
+                return it;
+            };
+
+            // fA1 and fA2 share identical visual/combined embedding -> near-duplicate!
+            QVERIFY(store.upsertItem(makeItem(fA1, 0, "Tracking bigfoot footprints in dense fog")) > 0);
+            QVERIFY(store.upsertItem(makeItem(fA2, 0, "Tracking bigfoot footprints in dense fog")) > 0);
+            QVERIFY(store.upsertItem(makeItem(fA3, 1, "Bigfoot studio podcast interview discussion")) > 0);
+            QVERIFY(store.upsertItem(makeItem(fB1, 2, "Artisan sourdough levain baking")) > 0);
+            QVERIFY(store.registerLibrary(dir.filePath("lib_a")));
+            QVERIFY(store.registerLibrary(dir.filePath("lib_b")));
+        }
+
+        FakeFilePicker picker;
+        Backend backend(dbPath, dir.filePath("missing_model"), &picker);
+        backend.openDirectory(dir.filePath("lib_a"), false);
+        QCOMPARE(backend.itemCount(), 3);
+        QCOMPARE(backend.libraries().size(), 2);
+
+        // Near-duplicate detector finds (fA1, fA2) at 100% similarity
+        backend.scanDuplicates(0.95);
+        QCOMPARE(backend.duplicatePairs().size(), 1);
+        QVERIFY(backend.duplicatePairs().first().toMap().value("similarity").toDouble() > 0.99);
+
+        // Boolean negative search: `bigfoot -podcast` matches expedition clips, excludes podcast
+        backend.setSearchQuery("bigfoot -podcast");
+        QCOMPARE(backend.matchingCount(), 2);
+        QCOMPARE(backend.searchMatches().size(), 2);
+
+        // Reverse "Find Similar" search against item 0 matches item 0 & its duplicate item 1
+        backend.findSimilarToMedia(0);
+        QVERIFY(!backend.similarSourceLabel().isEmpty());
+        QCOMPARE(backend.matchingCount(), 2);
+        backend.clearSearch();
+
+        // Cluster rename locks the custom label against future relabels
+        QVERIFY(!backend.clusters().empty());
+        int cid = backend.clusters().front().clusterId;
+        backend.renameCluster(cid, "My Locked Sasquatch Vault");
+        QCOMPARE(backend.clusters().front().label, QString("My Locked Sasquatch Vault"));
+        QVERIFY(backend.clusters().front().locked);
+
+        // Export .m3u playlist & zero-copy symlink folder
+        QString err;
+        const QString m3uPath = dir.filePath("out.m3u");
+        QVERIFY(nebula::Organizer::exportPlaylistM3u(backend.items(), m3uPath, err));
+        QFile mf(m3uPath);
+        QVERIFY(mf.open(QIODevice::ReadOnly));
+        QByteArray m3uData = mf.readAll();
+        QVERIFY(m3uData.startsWith("#EXTM3U"));
+        QVERIFY(m3uData.contains("bigfoot_expedition.mp4"));
+
+        int symCount = 0;
+        QVERIFY(nebula::Organizer::exportSymlinks(backend.items(), dir.filePath("symlinks"), "Bigfoot", symCount, err));
+        QCOMPARE(symCount, 3);
+        QVERIFY(QFileInfo(dir.filePath("symlinks/Bigfoot/bigfoot_expedition.mp4")).isSymLink());
+
+        // Switching to lib_b keeps lib_a cached; removing lib_a leaves lib_b intact!
+        backend.switchLibrary(dir.filePath("lib_b"));
+        QCOMPARE(backend.itemCount(), 1);
+        backend.removeLibrary(dir.filePath("lib_a"));
+        QCOMPARE(backend.libraries().size(), 1);
+        QCOMPARE(backend.itemCount(), 1);
+    }
+
 private:
     static void write(const QString &path, const QByteArray &contents) {
         QFile file(path);

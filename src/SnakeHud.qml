@@ -201,10 +201,33 @@ Rectangle {
                             elide: Text.ElideRight
                         }
 
-                        Text {
-                            text: Math.round((modelData.score || 0) * 100) + "%"
-                            color: "#8f9bb3"
-                            font.pixelSize: 10
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Text {
+                                text: Math.round((modelData.score || 0) * 100) + "%"
+                                color: "#8f9bb3"
+                                font.pixelSize: 10
+                            }
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                height: 17
+                                width: secSimTxt.implicitWidth + 8
+                                radius: 3
+                                color: Qt.rgba(1, 1, 1, 0.08)
+                                Text {
+                                    id: secSimTxt
+                                    anchors.centerIn: parent
+                                    text: qsTr("Similar")
+                                    color: "#cbd5e1"
+                                    font.pixelSize: 9
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.findSimilarToSection(backend.inspectedIndex, modelData.sectionIndex)
+                                }
+                            }
                         }
                     }
                 }

@@ -20,7 +20,7 @@ ApplicationWindow {
 
     property bool organizerMode: false
     property bool helpVisible: false
-    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus || labelerPopover.hasTextFocus || axesPopover.hasTextFocus
+    property bool textInputFocused: searchField.activeFocus || organizerPanel.hasTextFocus || labelerPopover.hasTextFocus || axesPopover.hasTextFocus || clusterFolderView.hasTextFocus
 
     // Keyboard-first shortcuts
     Shortcut {
@@ -38,6 +38,8 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible) {
                 win.helpVisible = false
+            } else if (libraryPopover.open) {
+                libraryPopover.open = false
             } else if (labelerPopover.open) {
                 labelerPopover.open = false
             } else if (axesPopover.open) {
@@ -155,6 +157,33 @@ ApplicationWindow {
             organizerMode: win.organizerMode
             boxSelectMode: organizerPanel.boxSelectActive
             showClusterColors: true
+
+            onNodeRightClicked: (idx, sx, sy) => {
+                nodeMenu.targetIndex = idx
+                nodeMenu.popup(sx, sy)
+            }
+        }
+
+        Menu {
+            id: nodeMenu
+            property int targetIndex: -1
+            MenuItem {
+                text: qsTr("Play Video")
+                onTriggered: backend.openMedia(nodeMenu.targetIndex)
+            }
+            MenuItem {
+                text: qsTr("Blow Up 4D Snake")
+                onTriggered: backend.inspectVideoSnake(nodeMenu.targetIndex)
+            }
+            MenuItem {
+                text: qsTr("Find Similar Videos")
+                onTriggered: backend.findSimilarToMedia(nodeMenu.targetIndex)
+            }
+            MenuSeparator {}
+            MenuItem {
+                text: qsTr("Toggle Select")
+                onTriggered: backend.toggleSelection(nodeMenu.targetIndex)
+            }
         }
 
         // Clickable 3D-Projected GMM+AIC Cluster Folder Pills floating right over each cluster!
@@ -174,7 +203,15 @@ ApplicationWindow {
                 border.width: 1
                 z: 10
 
-                HoverHandler { id: badgeHover }
+                HoverHandler {
+                    id: badgeHover
+                    onHoveredChanged: {
+                        if (hovered)
+                            viewport.highlightedClusterId = modelData.clusterId
+                        else if (viewport.highlightedClusterId === modelData.clusterId)
+                            viewport.highlightedClusterId = -1
+                    }
+                }
 
                 Row {
                     id: badgeRow
@@ -387,15 +424,40 @@ ApplicationWindow {
                     }
                 }
 
-                ToolButton {
-                    text: qsTr("Folder")
-                    font.pixelSize: 12
-                    onClicked: backend.pickAndIndexFolder()
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Open and index a folder (O)")
+                // Multi-Library Workspace Switcher button
+                Rectangle {
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: libBtnLbl.implicitWidth + 16
+                    radius: Math.min(4, theme.radius)
+                    color: libraryPopover.open ? Qt.alpha(theme.accent, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+                    border.color: libraryPopover.open ? theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                    border.width: 1
+
+                    Text {
+                        id: libBtnLbl
+                        anchors.centerIn: parent
+                        text: backend.libraries.length > 1
+                            ? qsTr("Libraries (%1)").arg(backend.libraries.length)
+                            : qsTr("Libraries")
+                        color: libraryPopover.open ? theme.accent : "#e2e8f0"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            axesPopover.open = false
+                            labelerPopover.open = false
+                            libraryPopover.open = !libraryPopover.open
+                        }
+                    }
+                    HoverHandler { id: libBtnHover }
+                    ToolTip.visible: libBtnHover.hovered
+                    ToolTip.text: qsTr("Switch between indexed folder libraries, open a new folder (O), or manage cache")
                 }
 
-                // Clear Cache button (two-click arming to prevent accidental wipes)
+                // Clear Current Library Cache button (two-click arming to prevent accidental wipes)
                 Rectangle {
                     id: clearCacheBtn
                     property bool armed: false
@@ -433,7 +495,7 @@ ApplicationWindow {
                             if (clearCacheBtn.armed) {
                                 clearArmTimer.stop()
                                 clearCacheBtn.armed = false
-                                backend.clearCache()
+                                backend.clearCurrentLibrary()
                                 viewport.resetCamera()
                             } else {
                                 clearCacheBtn.armed = true
@@ -471,7 +533,7 @@ ApplicationWindow {
                                 anchors.fill: parent
                                 verticalAlignment: Text.AlignVCenter
                                 visible: searchField.text.length === 0
-                                text: qsTr("Search visual or spoken topics (e.g. bigfoot)...  /")
+                                text: qsTr("Search topics (e.g. bigfoot -podcast)...  /")
                                 color: "#78839a"
                                 font.pixelSize: 13
                                 elide: Text.ElideRight
@@ -661,8 +723,9 @@ ApplicationWindow {
                     Text {
                         id: axesBtnLbl
                         anchors.centerIn: parent
-                        text: backend.projectionMode === "axes" ? qsTr("3D Axes") : qsTr("Axes")
-                        color: (axesPopover.open || backend.projectionMode === "axes") ? theme.accent : "#e2e8f0"
+                        text: backend.projectionMode === "axes" ? qsTr("3D Axes")
+                            : (backend.projectionMode === "guided" ? qsTr("Guided") : qsTr("Axes"))
+                        color: (axesPopover.open || backend.projectionMode !== "umap") ? theme.accent : "#e2e8f0"
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                     }
@@ -671,6 +734,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            libraryPopover.open = false
                             labelerPopover.open = false
                             axesPopover.open = !axesPopover.open
                         }
@@ -717,6 +781,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            libraryPopover.open = false
                             axesPopover.open = false
                             labelerPopover.open = !labelerPopover.open
                         }
@@ -730,6 +795,26 @@ ApplicationWindow {
                     onClicked: win.helpVisible = !win.helpVisible
                 }
             }
+        }
+
+        // Floating Multi-Library Switcher Popover
+        LibraryPopover {
+            id: libraryPopover
+            anchors.top: topBar.bottom
+            anchors.left: topBar.left
+            anchors.topMargin: 8
+        }
+
+        // Collapsible Timestamped Search & Find-Similar Match List Drawer
+        MatchListPanel {
+            id: matchListPanel
+            anchors.top: topBar.bottom
+            anchors.left: parent.left
+            anchors.bottom: clusterStrip.visible ? clusterStrip.top : bottomPill.top
+            anchors.topMargin: 10
+            anchors.leftMargin: 14
+            anchors.bottomMargin: 10
+            onLocateNode: (idx) => viewport.focusNode(idx)
         }
 
         // Floating 3D Axes Popover
@@ -813,7 +898,15 @@ ApplicationWindow {
                         border.width: 1
                         anchors.verticalCenter: parent.verticalCenter
 
-                        HoverHandler { id: chipHover }
+                        HoverHandler {
+                            id: chipHover
+                            onHoveredChanged: {
+                                if (hovered)
+                                    viewport.highlightedClusterId = modelData.clusterId
+                                else if (viewport.highlightedClusterId === modelData.clusterId)
+                                    viewport.highlightedClusterId = -1
+                            }
+                        }
 
                         Row {
                             id: chipRow
@@ -850,6 +943,7 @@ ApplicationWindow {
             anchors.right: parent.right
             width: win.organizerMode ? 348 : 0
             visible: width > 1
+            onLocateNode: (idx) => viewport.focusNode(idx)
             Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
 
@@ -959,6 +1053,7 @@ ApplicationWindow {
 
         // Familiar Folder-Looking UI for Clicked GMM+AIC Cluster
         ClusterFolderView {
+            id: clusterFolderView
             anchors.fill: parent
             onRequestOrganizeCluster: () => { win.organizerMode = true }
         }
